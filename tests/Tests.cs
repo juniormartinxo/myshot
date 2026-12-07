@@ -294,7 +294,223 @@ namespace MyShot {
     Check(doc.Marks[1].Text=="Texto atualizado"&&canvas.SelectedBounds.HasValue,"collapsed property rail edits text while preserving selection");Snapshot(editor,output,"editor-panels-text-selected.png");
    }
   }
-  static void Snapshot(Editor editor,string output,string name){Application.DoEvents();using(var image=new Bitmap(editor.Width,editor.Height)){editor.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));image.Save(Path.Combine(output,name));}}
+  // Camadas no documento: nomes, ordem, ocultar e travar, com desfazer; o desfoque age só no que está abaixo dele.
+  static void LayerChecks(Bitmap source){
+   using(var doc=new Document(source)){
+    var a=new Mark{Tool=Tool.Rectangle,A=new Point(60,60),B=new Point(220,180),Color=Color.Orange,Width=6,Filled=true};
+    var b=new Mark{Tool=Tool.Ellipse,A=new Point(140,100),B=new Point(300,240),Color=Color.FromArgb(255,30,90,200),Width=6,Filled=true};
+    var c=new Mark{Tool=Tool.Rectangle,A=new Point(400,60),B=new Point(500,160),Color=Color.Green,Width=4};
+    var t=new Mark{Tool=Tool.Text,A=new Point(20,300),B=new Point(20,300),Text="Olá camadas\nsegunda linha",FontSize=24,Color=Color.Blue};
+    doc.Add(a);doc.Add(b);doc.Add(c);doc.Add(t);
+    Check(Layers.Name(a)=="Retângulo 1"&&Layers.Name(b)=="Elipse 1"&&Layers.Name(c)=="Retângulo 2"&&Layers.Name(t)=="Olá camadas","layers are named by kind and creation order, text by its first line");
+    var overlap=new Point(180,140);
+    using(var before=doc.Render(null)){
+     Check(before.GetPixel(overlap.X,overlap.Y).ToArgb()==b.Color.ToArgb(),"the newer layer covers the older one");
+     Check(doc.Reorder(a,doc.Marks.Count-1)&&doc.Marks[doc.Marks.Count-1]==a,"a layer can be brought to the front");
+     using(var front=doc.Render(null))Check(front.GetPixel(overlap.X,overlap.Y).ToArgb()==Color.Orange.ToArgb(),"the layer brought to the front covers the others");
+     doc.Undo();using(var undone=doc.Render(null))Check(doc.Marks[0]==a&&Same(before,undone),"undo restores the layer order and the exact pixels");
+     doc.Redo();Check(doc.Marks[3]==a,"redo repeats the new order");doc.Undo();
+     Check(!doc.Reorder(a,0)&&!doc.Reorder(a,-5),"moving a layer to where it already is records nothing");
+    }
+    using(var withAll=doc.Render(null)){
+     Check(doc.SetHidden(c,true),"a layer can be hidden");
+     using(var hidden=doc.Render(null)){doc.Delete(c);using(var without=doc.Render(null))Check(Same(hidden,without),"a hidden layer is left out of the image as if deleted");doc.Undo();}
+     Check(doc.HitTest(new Point(400,100),2)==null,"a hidden layer cannot be clicked");
+     doc.Undo();using(var shown=doc.Render(null))Check(!c.Hidden&&Same(withAll,shown),"undo shows the layer again with the exact pixels");
+    }
+    var inside=new Point(280,200);
+    Check(doc.HitTest(inside,2)==b&&doc.SetLocked(b,true)&&doc.HitTest(inside,2)==null,"a click passes through a locked layer");
+    doc.Undo();Check(!b.Locked&&doc.HitTest(inside,2)==b,"undo unlocks the layer");
+   }
+   using(var doc=new Document(source)){
+    var line=new Mark{Tool=Tool.Line,A=new Point(310,262),B=new Point(470,262),Color=Color.Black,Width=2};
+    var blur=new Mark{Tool=Tool.Mosaic,A=new Point(300,250),B=new Point(480,380),Width=6};
+    doc.Add(line);doc.Add(blur);
+    using(var above=doc.Render(null)){
+     doc.Reorder(blur,0);
+     using(var below=doc.Render(null))Check(above.GetPixel(400,262).ToArgb()!=Color.Black.ToArgb()&&below.GetPixel(400,262).ToArgb()==Color.Black.ToArgb(),"blur affects only the layers below it");
+    }
+   }
+   LayerOptionChecks(source);
+  }
+  // Cor esperada de uma camada com opacidade sobre o que está embaixo, com folga de arredondamento.
+  static bool Blend(Color actual,Color under,Color over,double opacity,int tolerance){
+   Func<int,int,int> mix=(u,o)=>(int)Math.Round(u+(o-u)*opacity);
+   return Math.Abs(actual.R-mix(under.R,over.R))<=tolerance&&Math.Abs(actual.G-mix(under.G,over.G))<=tolerance&&Math.Abs(actual.B-mix(under.B,over.B))<=tolerance;
+  }
+  // Etapa 2 das camadas: opacidade, nome próprio e cópia (Ctrl+J).
+  static void LayerOptionChecks(Bitmap source){
+   using(var doc=new Document(source)){
+    var a=new Mark{Tool=Tool.Rectangle,A=new Point(60,60),B=new Point(220,180),Color=Color.FromArgb(255,200,40,40),Width=6,Filled=true};
+    doc.Add(a);
+    var spot=new Point(140,120);var under=source.GetPixel(spot.X,spot.Y);
+    using(var full=doc.Render(null)){
+     Check(a.Opacity==100&&full.GetPixel(spot.X,spot.Y).ToArgb()==a.Color.ToArgb(),"a new layer starts at 100% opacity");
+     Check(doc.SetOpacity(a,50),"the opacity of a layer can be changed");
+     using(var half=doc.Render(null))Check(Blend(half.GetPixel(spot.X,spot.Y),under,a.Color,.5,2),"a layer at 50% shows half of what is below it, in the export too");
+     Check(doc.SetOpacity(a,40)&&a.Opacity==40,"opacity changes in a row are applied");
+     doc.Undo();using(var undone=doc.Render(null))Check(a.Opacity==100&&Same(full,undone),"one undo reverts a run of opacity changes on the same layer");
+     doc.Redo();Check(a.Opacity==40,"redo reapplies the last opacity of the run");
+     int merge=Document.MergeMilliseconds;Document.MergeMilliseconds=0;
+     try{doc.SetOpacity(a,30);doc.Undo();Check(a.Opacity==40,"a later opacity change has its own undo");}finally{Document.MergeMilliseconds=merge;}
+     Check(!doc.SetOpacity(a,40),"setting the same opacity records nothing");
+     doc.SetOpacity(a,0);
+     using(var none=doc.Render(null))Check(Same(none,source)&&doc.HitTest(spot,2)==null,"a layer at 0% leaves the image untouched and cannot be clicked");
+     doc.SetOpacity(a,100);
+    }
+    // Etapa: o número continua cobrindo o círculo (a camada inteira fica translúcida, não cada parte dela).
+    var step=new Mark{Tool=Tool.Step,A=new Point(420,140),B=new Point(420,140),Number=doc.NextStep,FontSize=40,Color=Color.Crimson,TextColor=Color.White};
+    doc.Add(step);
+    Point digit=Point.Empty;
+    using(var solid=doc.Render(null))for(int y=110;y<170&&digit==Point.Empty;y++)for(int x=400;x<440;x++){var c=solid.GetPixel(x,y);if(c.R==255&&c.G==255&&c.B==255){digit=new Point(x,y);break;}}
+    doc.SetOpacity(step,50);
+    using(var faded=doc.Render(null))Check(digit!=Point.Empty&&Blend(faded.GetPixel(digit.X,digit.Y),source.GetPixel(digit.X,digit.Y),Color.White,.5,3),"a translucent step keeps its number over the circle");
+    // Imagem colada no tamanho original e redimensionada.
+    using(var picture=TestPicture(80,60)){
+     var exact=new Mark{Tool=Tool.Image,Picture=(Bitmap)picture.Clone(),A=new Point(120,300),B=new Point(120,300),PictureSize=new SizeF(80,60),Opacity=50};
+     var scaled=new Mark{Tool=Tool.Image,Picture=(Bitmap)picture.Clone(),A=new Point(320,300),B=new Point(320,300),PictureSize=new SizeF(160,120),Opacity=50};
+     doc.Add(exact);doc.Add(scaled);
+     using(var image=doc.Render(null)){
+      var origin=PictureGeometry.ExactOrigin(exact);
+      Check(Blend(image.GetPixel(origin.X+40,origin.Y+30),source.GetPixel(origin.X+40,origin.Y+30),picture.GetPixel(40,30),.5,2),"a pasted image at 50% blends with what is below");
+      Check(Blend(image.GetPixel(320,300),source.GetPixel(320,300),picture.GetPixel(40,30),.5,10),"a resized pasted image at 50% blends with what is below");
+     }
+    }
+    // Nome próprio, com desfazer; vazio volta ao automático.
+    Check(doc.Rename(a,"Cartão de destaque")&&Layers.Name(a)=="Cartão de destaque","a layer can be renamed");
+    doc.Undo();Check(Layers.Name(a)=="Retângulo 1","undo restores the automatic name");
+    doc.Redo();Check(!doc.Rename(a,"  Cartão de destaque  ")&&doc.Rename(a,"   ")&&Layers.Name(a)=="Retângulo 1","an empty name brings back the automatic one");
+    // Cópia logo acima, no mesmo lugar e com as mesmas propriedades.
+    doc.SetOpacity(a,70);int index=doc.Marks.IndexOf(a),before=doc.Marks.Count;
+    var copy=doc.Duplicate(a);
+    Check(copy!=null&&copy!=a&&doc.Marks.IndexOf(copy)==index+1&&copy.A==a.A&&copy.B==a.B&&copy.Opacity==70&&Layers.Name(copy)=="Retângulo 1 cópia","duplicating puts an identical copy right above the layer");
+    copy.Translate(new Point(5,5));Check(a.A==new Point(60,60),"the copy moves on its own");
+    doc.Undo();Check(doc.Marks.Count==before&&!doc.Marks.Contains(copy),"undo removes the copy");
+    var second=doc.Duplicate(step);Check(second.Number==step.Number+1&&Layers.Name(second)=="Etapa "+second.Number,"a duplicated step takes the next number");
+    var image2=doc.Marks[doc.Marks.Count-2];var picCopy=doc.Duplicate(image2);
+    Check(picCopy.Picture==image2.Picture&&Layers.Name(picCopy)=="Imagem colada 1 cópia","a duplicated pasted image shares the picture");
+   }
+  }
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern short VkKeyScan(char ch);
+  static object Private(object target,string name){return target.GetType().GetField(name,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(target);}
+  // Painel Camadas no editor: seleção nos dois sentidos, olho, cadeado, arrastar para reordenar, atalhos e F7.
+  static void LayersFlow(Bitmap source,string output){
+   using(var home=new Home())using(var editor=new Editor(source,home)){
+    editor.Show();Application.DoEvents();
+    var canvas=Find<Canvas>(editor);var panel=Find<LayersPanel>(editor);var doc=(Document)Private(editor,"doc");
+    bool startedHidden=!panel.Visible;
+    if(startedHidden)Key(editor,Keys.F7);
+    Application.DoEvents();
+    Check(panel.Visible&&canvas.RightInset>0&&canvas.View.Right<=panel.Left,"layers panel sits to the right of the image without covering it");
+    ToolButton(editor,"Retângulo");Mouse(canvas,"Down",OnCanvas(canvas,new Point(60,60)));Mouse(canvas,"Up",OnCanvas(canvas,new Point(220,180)));
+    ToolButton(editor,"Elipse");Mouse(canvas,"Down",OnCanvas(canvas,new Point(140,100)));Mouse(canvas,"Up",OnCanvas(canvas,new Point(300,240)));
+    var rect=doc.Marks[0];var ellipse=doc.Marks[1];
+    var list=(Control)Private(panel,"list");
+    int rowHeight=(int)Math.Round(44*list.DeviceDpi/96f);
+    Func<int,int> rowY=row=>row*rowHeight+rowHeight/2;
+    Func<Mark,int> rowOf=m=>doc.Marks.Count-1-doc.Marks.IndexOf(m);
+    int eyeX=(int)Math.Round(18*list.DeviceDpi/96f),lockX=list.Width-(int)Math.Round(22*list.DeviceDpi/96f),nameX=list.Width/2;
+    Mouse(list,"Down",new Point(nameX,rowY(rowOf(rect))));Mouse(list,"Up",new Point(nameX,rowY(rowOf(rect))));
+    Check(Private(editor,"selectedMark")==rect&&canvas.SelectedBounds.HasValue,"clicking a layer selects its object in the image");
+    var hit=OnCanvas(canvas,new Point(280,200));Mouse(canvas,"Down",hit);Mouse(canvas,"Up",hit);
+    Check(Private(list,"selected")==ellipse,"selecting an object in the image highlights its layer");
+    Mouse(list,"Down",new Point(eyeX,rowY(rowOf(ellipse))));
+    using(var export=doc.Render(null))Check(ellipse.Hidden&&Same(export,canvas.Image)&&!canvas.SelectedBounds.HasValue,"the eye hides the layer in the editor and in the export");
+    Mouse(canvas,"Down",hit);Mouse(canvas,"Up",hit);Check(Private(editor,"selectedMark")!=ellipse,"a hidden layer cannot be picked in the image");
+    Key(editor,Keys.Control|Keys.Z);
+    using(var export=doc.Render(null))Check(!ellipse.Hidden&&Same(export,canvas.Image),"undo shows the hidden layer again");
+    Mouse(list,"Down",new Point(lockX,rowY(rowOf(rect))));
+    Mouse(list,"Down",new Point(nameX,rowY(rowOf(rect))));Mouse(list,"Up",new Point(nameX,rowY(rowOf(rect))));
+    var where=rect.A;Key(editor,Keys.Right);Key(editor,Keys.Delete);
+    var options=(Control)Private(editor,"optionsRow");
+    Check(rect.Locked&&doc.Marks.Contains(rect)&&rect.A==where&&canvas.SelectedBounds.HasValue&&!options.Visible,"a locked layer stays selectable but cannot be moved or deleted, and the empty options bar hides");
+    Mouse(list,"Down",new Point(lockX,rowY(rowOf(rect))));Check(!rect.Locked,"the padlock unlocks the layer");
+    int top=rowY(0);Mouse(list,"Down",new Point(nameX,top));Mouse(list,"Move",new Point(nameX,top+rowHeight/2));Mouse(list,"Move",new Point(nameX,2*rowHeight));Mouse(list,"Up",new Point(nameX,2*rowHeight));
+    using(var export=doc.Render(null))Check(doc.Marks[0]==ellipse&&doc.Marks[1]==rect&&Same(export,canvas.Image),"dragging a layer in the panel changes the order in the image");
+    Key(editor,Keys.Control|Keys.Z);Check(doc.Marks[0]==rect,"undo restores the order changed by dragging");
+    short scan=VkKeyScan(']');
+    if(scan!=-1&&(scan&0xFF00)==0){
+     Keys close=(Keys)(scan&0xFF);
+     Mouse(list,"Down",new Point(nameX,rowY(rowOf(rect))));Mouse(list,"Up",new Point(nameX,rowY(rowOf(rect))));
+     Key(editor,Keys.Control|close);Check(doc.Marks[1]==rect,"Ctrl+] brings the selected layer up");
+     Key(editor,Keys.Control|Keys.Z);Check(doc.Marks[0]==rect,"undo restores the order changed by the shortcut");
+    }else Console.WriteLine("SKIPPED Ctrl+] shortcut: the keyboard layout needs Shift for ]");
+    LayerOptionsFlow(output,editor,doc,canvas,panel,list,rect,nameX,lockX,rowY,rowOf);
+    // Painel com várias camadas, uma oculta e uma travada (o DrawToBitmap do editor inteiro não desenha o que fica por cima da imagem).
+    doc.Add(new Mark{Tool=Tool.Text,A=new Point(330,40),B=new Point(330,40),Text="Título da composição",FontSize=26,Color=Color.White});
+    doc.Add(new Mark{Tool=Tool.Step,A=new Point(420,200),B=new Point(420,200),Number=doc.NextStep,FontSize=20,Color=Color.Crimson,TextColor=Color.White,Opacity=60});
+    doc.Add(new Mark{Tool=Tool.Mosaic,A=new Point(480,260),B=new Point(600,360),Width=6});
+    using(var picture=TestPicture(160,90))doc.Add(new Mark{Tool=Tool.Image,Picture=(Bitmap)picture.Clone(),A=new Point(520,120),B=new Point(520,120),PictureSize=new SizeF(160,90),Angle=-8,Name="Logo do cliente"});
+    doc.SetHidden(ellipse,true);doc.SetLocked(rect,true);
+    typeof(Editor).GetMethod("Changed",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(editor,null);
+    Mouse(list,"Down",new Point(nameX,rowY(2)));Mouse(list,"Up",new Point(nameX,rowY(2)));
+    Application.DoEvents();
+    using(var image=new Bitmap(panel.Width,panel.Height)){panel.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));image.Save(Path.Combine(output,"editor-layers-panel.png"));}
+    Snapshot(editor,output,"editor-layers.png");
+    int narrow=canvas.View.Width;Key(editor,Keys.F7);Application.DoEvents();
+    Check(!panel.Visible&&canvas.RightInset==0&&canvas.View.Width>=narrow,"F7 hides the layers panel and the image takes the space");
+    Key(editor,Keys.F7);Application.DoEvents();Check(panel.Visible,"F7 shows the layers panel again");
+    if(startedHidden)Key(editor,Keys.F7);
+   }
+  }
+  static void Invoke(Control target,string method,object argument){target.GetType().GetMethod(method,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.FlattenHierarchy).Invoke(target,new[]{argument});}
+  static Bitmap Frame(Control control){var image=new Bitmap(control.Width,control.Height);control.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));return image;}
+  // Etapa 2 no editor: régua e campo de opacidade, renomear (duplo clique, F2), duplicar (Ctrl+J e botão) e arraste translúcido.
+  static void LayerOptionsFlow(string output,Editor editor,Document doc,Canvas canvas,LayersPanel panel,Control list,Mark rect,int nameX,int lockX,Func<int,int> rowY,Func<Mark,int> rowOf){
+   Mouse(list,"Down",new Point(nameX,rowY(rowOf(rect))));Mouse(list,"Up",new Point(nameX,rowY(rowOf(rect))));
+   var slider=(Control)Private(panel,"slider");var field=(NumberField)Private(panel,"opacityField");
+   Check(slider.Enabled&&field.Enabled&&field.Value==100,"the opacity of the selected layer shows in the panel");
+   field.Value=40;Application.DoEvents();
+   using(var export=doc.Render(null))Check(rect.Opacity==40&&(int)slider.GetType().GetProperty("Value",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(slider)==40&&Same(export,canvas.Image),"typing an opacity changes the layer in the image and moves the slider");
+   Mouse(slider,"Down",new Point(slider.Width/2,slider.Height/2));Mouse(slider,"Up",new Point(slider.Width/2,slider.Height/2));
+   Check(rect.Opacity>=45&&rect.Opacity<=55&&field.Value==rect.Opacity,"clicking the middle of the slider sets about 50% and updates the field");
+   Key(editor,Keys.Control|Keys.Z);Check(rect.Opacity==100&&field.Value==100,"one undo reverts the opacity adjustments");
+   Mouse(list,"Down",new Point(lockX,rowY(rowOf(rect))));Application.DoEvents();
+   Check(!slider.Enabled&&!field.Enabled,"a locked layer cannot change opacity");
+   Mouse(list,"Down",new Point(lockX,rowY(rowOf(rect))));
+   // Arraste de uma camada translúcida: o quadro ao vivo já mostra a transparência, igual ao resultado final.
+   field.Value=50;
+   Point grab=OnCanvas(canvas,new Point(80,70)),probe=OnCanvas(canvas,new Point(100,90));
+   Mouse(canvas,"Down",grab);Mouse(canvas,"Move",new Point(grab.X+4,grab.Y+3));Mouse(canvas,"Move",new Point(grab.X+8,grab.Y+6));
+   Color live;using(var frame=Frame(canvas))live=frame.GetPixel(probe.X,probe.Y);
+   Mouse(canvas,"Up",new Point(grab.X+8,grab.Y+6));Application.DoEvents();
+   Color done;using(var frame=Frame(canvas))done=frame.GetPixel(probe.X,probe.Y);
+   Check(Math.Abs(live.R-done.R)<=12&&Math.Abs(live.G-done.G)<=12&&Math.Abs(live.B-done.B)<=12&&rect.Opacity==50,"a translucent layer looks the same while dragged and after");
+   Key(editor,Keys.Control|Keys.Z);Key(editor,Keys.Control|Keys.Z);
+   // Renomear com duplo clique: Enter confirma.
+   int count=doc.Marks.Count;
+   Mouse(list,"Down",new Point(nameX,rowY(rowOf(rect))));Mouse(list,"DoubleClick",new Point(nameX,rowY(rowOf(rect))));
+   var box=Private(list,"nameBox") as TextBox;
+   Check(box!=null&&box.Text=="Retângulo 1"&&panel.Renaming,"double-clicking a layer opens its name for editing");
+   Key(editor,Keys.Control|Keys.Z);Check(doc.Marks.Count==count&&panel.Renaming,"while renaming, the editor shortcuts stay out of the way");
+   using(var image=Frame(panel))image.Save(Path.Combine(output,"editor-layers-rename.png"));
+   box.Text="Cartão";Invoke(box,"OnKeyDown",new KeyEventArgs(Keys.Enter));Application.DoEvents();
+   Check(Layers.Name(rect)=="Cartão"&&!panel.Renaming,"Enter gives the layer the typed name");
+   Key(editor,Keys.F2);box=Private(list,"nameBox") as TextBox;
+   Check(box!=null&&box.Text=="Cartão","F2 renames the selected layer");
+   box.Text="Outro";Invoke(box,"OnKeyDown",new KeyEventArgs(Keys.Escape));Application.DoEvents();
+   Check(Layers.Name(rect)=="Cartão"&&!panel.Renaming,"Esc keeps the previous name");
+   Key(editor,Keys.Control|Keys.Z);Check(Layers.Name(rect)=="Retângulo 1","undo restores the name");
+   // Duplicar: Ctrl+J e o botão do painel.
+   int index=doc.Marks.IndexOf(rect);
+   Key(editor,Keys.Control|Keys.J);
+   var copy=(Mark)Private(editor,"selectedMark");
+   using(var export=doc.Render(null))Check(doc.Marks.Count==count+1&&copy!=rect&&doc.Marks.IndexOf(copy)==index+1&&copy.A==rect.A&&Layers.Name(copy)=="Retângulo 1 cópia"&&Same(export,canvas.Image),"Ctrl+J duplicates the layer right above it and selects the copy");
+   StripButton(panel,"Duplicar camada (Ctrl+J)").PerformClick();
+   Check(doc.Marks.Count==count+2&&Layers.Name((Mark)Private(editor,"selectedMark"))=="Retângulo 1 cópia cópia","the panel button duplicates too");
+   Key(editor,Keys.Control|Keys.Z);Key(editor,Keys.Control|Keys.Z);
+   using(var export=doc.Render(null))Check(doc.Marks.Count==count&&Same(export,canvas.Image),"undo removes the copies");
+  }
+  // DrawToBitmap da janela desenha a imagem por cima da barra, das opções e do painel Camadas; eles são desenhados depois, cada um no seu lugar.
+  static void Snapshot(Editor editor,string output,string name){
+   Application.DoEvents();
+   using(var image=new Bitmap(editor.Width,editor.Height)){
+    editor.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
+    var client=editor.PointToScreen(Point.Empty);var offset=new Point(client.X-editor.Left,client.Y-editor.Top);
+    for(int i=editor.Controls.Count-1;i>=0;i--){var c=editor.Controls[i];if(c is Canvas||!c.Visible||c.Width<1||c.Height<1)continue;c.DrawToBitmap(image,new Rectangle(c.Left+offset.X,c.Top+offset.Y,c.Width,c.Height));}
+    image.Save(Path.Combine(output,name));
+   }
+  }
   static void Movement(Bitmap source,string output){
    foreach(Tool tool in Enum.GetValues(typeof(Tool)))using(var doc=new Document(source)){
     var mark=new Mark{Tool=tool,A=new Point(100,100),B=new Point(240,180),Color=Color.FromArgb(200,230,50,70),Width=5,Text="Texto\nem duas linhas",FontSize=24,Number=1};mark.Points.Add(mark.A);mark.Points.Add(new Point(160,140));mark.Points.Add(mark.B);Dress(mark);doc.Add(mark);
@@ -520,6 +736,8 @@ namespace MyShot {
      DragSpeed(output);
      Editing(source,output);
      SidebarFlow(source,output);
+     LayerChecks(source);
+     LayersFlow(source,output);
      using(var doc=new Document(source)){
       using(var b=doc.Render(null))Check(Same(source,b),"unannotated image preserves every pixel");
       foreach(Tool t in Enum.GetValues(typeof(Tool))){
