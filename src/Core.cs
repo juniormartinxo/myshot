@@ -16,6 +16,7 @@ namespace MyShot {
   [DllImport("user32.dll")] internal static extern bool SetProcessDpiAwarenessContext(IntPtr context);
   [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("dwmapi.dll")] internal static extern int DwmFlush();
+  [DllImport("user32.dll")] internal static extern uint MapVirtualKey(uint code,uint mapType);
  }
  [DataContract] internal sealed class Preferences {
   [DataMember] public string Folder = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
@@ -41,6 +42,8 @@ namespace MyShot {
   [DataMember] public int FontSize = 16;
   [DataMember] public string FontFamily = "Segoe UI";
   [DataMember] public bool Filled;
+  // Painel Camadas do editor escondido (F7). Falso, o padrão, mostra o painel.
+  [DataMember] public bool LayersHidden;
   // Última região capturada, em coordenadas da tela virtual. Largura ou altura menor que 2 = nenhuma.
   [DataMember] public int RegionX, RegionY, RegionWidth, RegionHeight;
   internal Rectangle? LastRegion { get { return RegionWidth>1 && RegionHeight>1 ? new Rectangle(RegionX,RegionY,RegionWidth,RegionHeight) : (Rectangle?)null; } }
@@ -94,6 +97,13 @@ namespace MyShot {
   // Recorte da imagem colada, em pixels da imagem de origem. Vazio = imagem inteira.
   internal RectangleF Crop;
   internal RectangleF Source {get{return Crop.IsEmpty&&Picture!=null?new RectangleF(0,0,Picture.Width,Picture.Height):Crop;}}
+  // Camada: oculta não aparece nem é exportada; travada não pode ser movida, editada nem excluída.
+  // Serial numera os objetos de cada tipo na ordem de criação, para o nome no painel ("Retângulo 2").
+  internal bool Hidden,Locked;
+  internal int Serial;
+  // Opacidade da camada inteira (0 a 100), aplicada sobre a cor do objeto. Nome dado pelo usuário; nulo = nome automático.
+  internal int Opacity=100;
+  internal string Name;
   internal Rectangle Rect { get { return Geometry.Between(A,B); } }
   internal Mark Translated(Point delta){var copy=(Mark)MemberwiseClone();copy.Points=new List<Point>(Points);copy.Translate(delta);return copy;}
   internal void Translate(Point delta){A.Offset(delta);B.Offset(delta);for(int i=0;i<Points.Count;i++){var p=Points[i];p.Offset(delta);Points[i]=p;}}
@@ -117,11 +127,70 @@ namespace MyShot {
   internal bool CanUndo {get{return undo.Count>0;}}
   internal bool CanRedo {get{return redo.Count>0;}}
   internal int NextStep {get {int n=1;foreach(var m in Marks)if(m.Tool==Tool.Step)n=Math.Max(n,m.Number+1);return n;}}
+  // Muda a cada alteração registrada, desfeita ou refeita: o painel Camadas só se redesenha quando ela muda.
+  internal int Version {get;private set;}
+  readonly Dictionary<Tool,int> serials=new Dictionary<Tool,int>();
   internal Document(Bitmap source) {Original=(Bitmap)source.Clone();}
   // Imagens coladas pertencem ao documento (inclusive as que só existem no histórico) e são liberadas com ele.
   readonly HashSet<Bitmap> pictures=new HashSet<Bitmap>();
-  internal void Add(Mark mark) {if(mark.Picture!=null)pictures.Add(mark.Picture);int index=Marks.Count;Marks.Add(mark);Record(new Edit{Undo=()=>Marks.Remove(mark),Redo=()=>Marks.Insert(index,mark)});}
-  void Record(Edit edit){undo.Push(edit);redo.Clear();}
+  internal void Add(Mark mark) {Insert(mark,Marks.Count);}
+  internal void Insert(Mark mark,int index) {
+   if(mark.Picture!=null)pictures.Add(mark.Picture);
+   if(mark.Serial==0){int last;serials.TryGetValue(mark.Tool,out last);mark.Serial=last+1;serials[mark.Tool]=last+1;}
+   index=Math.Max(0,Math.Min(Marks.Count,index));
+   Marks.Insert(index,mark);Record(new Edit{Undo=()=>Marks.Remove(mark),Redo=()=>Marks.Insert(index,mark)});
+  }
+  // Cópia logo acima da original e no mesmo lugar, como o Ctrl+J do Photoshop. A etapa copiada ganha o próximo número;
+  // as outras ficam com o nome da original + " cópia". A imagem colada é compartilhada (nunca é alterada).
+  internal Mark Duplicate(Mark mark){
+   int index=Marks.IndexOf(mark);if(index<0)return null;
+   var copy=mark.Translated(Point.Empty);copy.Serial=0;
+   if(copy.Tool==Tool.Step){copy.Number=NextStep;copy.Name=null;}else copy.Name=Layers.Name(mark)+" cópia";
+   Insert(copy,index+1);
+   return copy;
+  }
+  // Nome vazio volta ao nome automático.
+  internal bool Rename(Mark mark,string name){
+   name=name==null?null:name.Trim();if(String.IsNullOrEmpty(name))name=null;
+   if(!Marks.Contains(mark)||mark.Name==name)return false;
+   string previous=mark.Name;mark.Name=name;
+   Record(new Edit{Undo=()=>mark.Name=previous,Redo=()=>mark.Name=name});
+   return true;
+  }
+  // Ajustes seguidos de opacidade na mesma camada (setas, roda do mouse) viram um único Desfazer.
+  internal static int MergeMilliseconds=1500;
+  Edit lastOpacity;Mark lastOpacityMark;DateTime lastOpacityTime;
+  internal bool SetOpacity(Mark mark,int opacity){
+   opacity=Math.Max(0,Math.Min(100,opacity));
+   if(!Marks.Contains(mark)||mark.Opacity==opacity)return false;
+   int previous=mark.Opacity;mark.Opacity=opacity;
+   var now=DateTime.UtcNow;
+   if(lastOpacity!=null&&undo.Count>0&&undo.Peek()==lastOpacity&&lastOpacityMark==mark&&(now-lastOpacityTime).TotalMilliseconds<MergeMilliseconds){
+    lastOpacity.Redo=()=>mark.Opacity=opacity;Version++;
+   }else{
+    lastOpacity=new Edit{Undo=()=>mark.Opacity=previous,Redo=()=>mark.Opacity=opacity};lastOpacityMark=mark;Record(lastOpacity);
+   }
+   lastOpacityTime=now;
+   return true;
+  }
+  void Record(Edit edit){undo.Push(edit);redo.Clear();Version++;}
+  // Ordem das camadas: índice 0 é a mais ao fundo (logo acima da captura); a última da lista fica na frente.
+  internal bool Reorder(Mark mark,int index){
+   int from=Marks.IndexOf(mark);if(from<0)return false;
+   index=Math.Max(0,Math.Min(Marks.Count-1,index));if(index==from)return false;
+   Action<int> place=i=>{Marks.Remove(mark);Marks.Insert(i,mark);};
+   place(index);
+   Record(new Edit{Undo=()=>place(from),Redo=()=>place(index)});
+   return true;
+  }
+  internal bool SetHidden(Mark mark,bool hidden){
+   if(!Marks.Contains(mark)||mark.Hidden==hidden)return false;
+   mark.Hidden=hidden;Record(new Edit{Undo=()=>mark.Hidden=!hidden,Redo=()=>mark.Hidden=hidden});return true;
+  }
+  internal bool SetLocked(Mark mark,bool locked){
+   if(!Marks.Contains(mark)||mark.Locked==locked)return false;
+   mark.Locked=locked;Record(new Edit{Undo=()=>mark.Locked=!locked,Redo=()=>mark.Locked=locked});return true;
+  }
   internal bool Move(Mark mark,Point delta){
    if(!Marks.Contains(mark))return false;delta=AnnotationGeometry.LimitMove(mark,delta,Original.Size);if(delta==Point.Empty)return false;
    mark.Translate(delta);Point inverse=new Point(-delta.X,-delta.Y);Record(new Edit{Undo=()=>mark.Translate(inverse),Redo=()=>mark.Translate(delta)});return true;
@@ -157,9 +226,10 @@ namespace MyShot {
    Record(new Edit{Undo=()=>apply(previousCenter,previousSize,previousAngle,previousCrop),Redo=()=>apply(center,size,angle,crop)});
    return true;
   }
-  internal Mark HitTest(Point point,float tolerance){for(int i=Marks.Count-1;i>=0;i--)if(AnnotationGeometry.Hit(Marks[i],point,tolerance))return Marks[i];return null;}
-  internal void Undo(){if(CanUndo){var edit=undo.Pop();edit.Undo();redo.Push(edit);}}
-  internal void Redo(){if(CanRedo){var edit=redo.Pop();edit.Redo();undo.Push(edit);}}
+  // Clique na imagem: camadas ocultas e travadas ficam de fora (o clique passa para a de baixo).
+  internal Mark HitTest(Point point,float tolerance){for(int i=Marks.Count-1;i>=0;i--){var m=Marks[i];if(!m.Hidden&&!m.Locked&&m.Opacity>0&&AnnotationGeometry.Hit(m,point,tolerance))return m;}return null;}
+  internal void Undo(){if(CanUndo){var edit=undo.Pop();edit.Undo();redo.Push(edit);Version++;}}
+  internal void Redo(){if(CanRedo){var edit=redo.Pop();edit.Redo();undo.Push(edit);Version++;}}
   internal Bitmap Render(Mark pending,Mark replacing=null,Mark replacement=null) {
    var b=new Bitmap(Original.Width,Original.Height,PixelFormat.Format32bppArgb);
    RenderInto(b,new Rectangle(Point.Empty,Original.Size),pending,replacing,replacement);
@@ -171,7 +241,7 @@ namespace MyShot {
   internal Rectangle RenderInto(Bitmap target,Rectangle region,Mark pending,Mark replacing=null,Mark replacement=null,int layerCount=-1) {
    int count=layerCount<0?Marks.Count:Math.Min(layerCount,Marks.Count);
    var layers=new List<Mark>(count+1);
-   for(int i=0;i<count;i++){var m=Marks[i];layers.Add(m==replacing&&replacement!=null?replacement:m);}
+   for(int i=0;i<count;i++){var m=Marks[i];if(m.Hidden)continue;layers.Add(m==replacing&&replacement!=null?replacement:m);}
    if(pending!=null)layers.Add(pending);
    var all=new Rectangle(Point.Empty,Original.Size);
    region=Rectangle.Intersect(all,region);
@@ -201,6 +271,8 @@ namespace MyShot {
   // Rect exclui a última linha e coluna (FromLTRB); o +1 garante que o mosaico cubra até a borda da imagem.
   static Rectangle MosaicArea(Mark m){return Rectangle.FromLTRB(m.Rect.Left,m.Rect.Top,m.Rect.Right+1,m.Rect.Bottom+1);}
   static void Draw(Bitmap b,Mark m,Rectangle clip) {
+   float opacity=Math.Max(0,Math.Min(100,m.Opacity))/100f;
+   if(opacity<=0)return;
    if(m.Tool==Tool.Mosaic) {
     Rectangle r=Rectangle.Intersect(new Rectangle(Point.Empty,b.Size),MosaicArea(m));
     if(r.Width==0||r.Height==0||!r.IntersectsWith(clip))return;
@@ -209,13 +281,49 @@ namespace MyShot {
     using(var sample=b.Clone(r,PixelFormat.Format32bppArgb))using(var g=Graphics.FromImage(b))
      for(int y=r.Top;y<r.Bottom;y+=block)for(int x=r.Left;x<r.Right;x+=block) {
       int w=Math.Min(block,r.Right-x),h=Math.Min(block,r.Bottom-y); Color c=sample.GetPixel(x-r.X+w/2,y-r.Y+h/2);
+      // Com opacidade, cada bloco entra misturado ao que já está embaixo.
+      if(opacity<1)c=Color.FromArgb((int)Math.Round(c.A*opacity),c);
       using(var brush=new SolidBrush(c))g.FillRectangle(brush,x,y,w,h);
      }
     return;
    }
    // Imagem colada girada ou redimensionada: reamostragem própria, direto nos pixels (o GDI+ levava centenas de ms).
    if(m.Tool==Tool.Image&&!Exact(m)){PictureRaster.Draw(b,clip,m);return;}
+   if(opacity<1){DrawFaded(b,m,clip,opacity);return;}
    using(var g=Graphics.FromImage(b)){g.SetClip(clip);DrawMark(g,m);}
+  }
+  // Camada com opacidade: o objeto é desenhado sozinho numa camada transparente, que entra na imagem com a opacidade.
+  // Assim as partes do próprio objeto não ficam transparentes entre si (o número da etapa continua cobrindo o círculo).
+  static void DrawFaded(Bitmap target,Mark m,Rectangle clip,float opacity){
+   var area=Rectangle.Intersect(Rectangle.Intersect(clip,new Rectangle(Point.Empty,target.Size)),Reach(m));
+   if(area.Width<=0||area.Height<=0)return;
+   using(var layer=new Bitmap(area.Width,area.Height,PixelFormat.Format32bppPArgb)){
+    using(var g=Graphics.FromImage(layer)){g.TranslateTransform(-area.X,-area.Y);DrawMark(g,m);}
+    Fade(layer,opacity);
+    using(var g=Graphics.FromImage(target)){g.InterpolationMode=InterpolationMode.NearestNeighbor;g.PixelOffsetMode=PixelOffsetMode.Half;g.DrawImage(layer,area,0,0,area.Width,area.Height,GraphicsUnit.Pixel);}
+   }
+  }
+  // Multiplica uma imagem em alfa pré-multiplicado pela opacidade (todos os canais, o que mantém as cores).
+  internal static unsafe void Fade(Bitmap layer,float opacity){
+   if(opacity>=1)return;
+   int scale=(int)Math.Round(Math.Max(0,opacity)*65536);
+   var data=layer.LockBits(new Rectangle(Point.Empty,layer.Size),ImageLockMode.ReadWrite,PixelFormat.Format32bppPArgb);
+   try{
+    IntPtr scan=data.Scan0;int stride=data.Stride,width=layer.Width;
+    Workers.For(layer.Height,y=>{
+     uint* p=(uint*)((byte*)scan+(long)y*stride);
+     for(int x=0;x<width;x++){
+      uint c=p[x];if(c==0)continue;
+      uint a=(uint)(((c>>24)*scale+32768)>>16),r=(uint)((((c>>16)&255)*scale+32768)>>16),g=(uint)((((c>>8)&255)*scale+32768)>>16),b=(uint)(((c&255)*scale+32768)>>16);
+      p[x]=(a<<24)|(r<<16)|(g<<8)|b;
+     }
+    });
+   }finally{layer.UnlockBits(data);}
+  }
+  // Área que um objeto pinta, com folga para traço, antisserrilhado e texto.
+  internal static Rectangle Reach(Mark m){
+   var b=AnnotationGeometry.Bounds(m);float pad=4+(m.Tool==Tool.Text||m.Tool==Tool.Step?m.FontSize/2:m.Width);
+   return Rectangle.FromLTRB((int)Math.Floor(b.Left-pad),(int)Math.Floor(b.Top-pad),(int)Math.Ceiling(b.Right+pad),(int)Math.Ceiling(b.Bottom+pad));
   }
   // No tamanho original e sem rotação, a imagem colada (ou o recorte dela) entra pixel a pixel, sem reamostragem.
   static bool Exact(Mark m){var source=m.Source;var whole=Rectangle.Round(source);return m.Angle==0&&(RectangleF)whole==source&&m.PictureSize==(SizeF)whole.Size;}

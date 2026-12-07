@@ -36,6 +36,9 @@ namespace MyShot {
    int loX=Math.Max(0,(int)Math.Floor(minU)),hiX=Math.Min(level.Width-1,(int)Math.Ceiling(maxU)),loY=Math.Max(0,(int)Math.Floor(minV)),hiY=Math.Min(level.Height-1,(int)Math.Ceiling(maxV));
    double radians=m.Angle*Math.PI/180,cos=Math.Cos(radians),sin=Math.Sin(radians);
    double halfW=m.PictureSize.Width/2.0,halfH=m.PictureSize.Height/2.0,cx=m.A.X,cy=m.A.Y;
+   // Opacidade da camada: a imagem é uma camada só, então basta multiplicar a cobertura de cada pixel.
+   double fade=Math.Max(0,Math.Min(100,m.Opacity))/100.0;
+   if(fade<=0)return;
    // Derivadas: quanto u e v (no nível) andam quando o pixel da captura anda 1 em x ou em y.
    double dux=cos*kx*lx,duy=sin*kx*lx,dvx=-sin*ky*ly,dvy=cos*ky*ly;
    var offsets=new double[n];for(int i=0;i<n;i++)offsets[i]=(i+.5)/n-.5;
@@ -52,7 +55,7 @@ namespace MyShot {
       double localX=px*cos+py*sin,localY=-px*sin+py*cos;
       double coverX=halfW-Math.Abs(localX)+.5,coverY=halfH-Math.Abs(localY)+.5;
       if(coverX<=0||coverY<=0)continue;
-      double cover=(coverX>1?1:coverX)*(coverY>1?1:coverY);
+      double cover=(coverX>1?1:coverX)*(coverY>1?1:coverY)*fade;
       double u=(source.Left+(localX+halfW)*kx)*lx-.5,v=(source.Top+(localY+halfH)*ky)*ly-.5;
       double a=0,r=0,g=0,bl=0,a1,r1,g1,b1;
       if(cubic)Bicubic(pixels,lw,loX,hiX,loY,hiY,Clamp(u,minU,maxU),Clamp(v,minV,maxV),out a,out r,out g,out bl);

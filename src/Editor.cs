@@ -1,5 +1,7 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Windows.Forms;
 
 namespace MyShot {
@@ -10,13 +12,17 @@ namespace MyShot {
   readonly Label info=new Label{Dock=DockStyle.Bottom,Height=34,Padding=new Padding(16,8,0,0),Font=new Font("Segoe UI",9),ForeColor=Theme.Muted,BackColor=Theme.Surface,AutoEllipsis=true};
   readonly ToolStrip toolbar=new ToolStrip{GripStyle=ToolStripGripStyle.Hidden,Dock=DockStyle.None,AutoSize=true,BackColor=Theme.Surface,Renderer=new ShotStripRenderer(),ImageScalingSize=new Size(Theme.BarIconSize,Theme.BarIconSize),Padding=new Padding(6),Font=new Font("Segoe UI",9)};
   readonly FlowLayoutPanel optionsRow=new FlowLayoutPanel{Dock=DockStyle.None,AutoSize=false,WrapContents=false,BackColor=Theme.Surface,Padding=new Padding(12,8,12,8)};
-  readonly ToolStripButton undo,redo,moveButton;
+  readonly ToolStripButton undo,redo,moveButton,layersButton;
+  // Painel Camadas à direita (F7): cada objeto é uma camada, na ordem em que é desenhado.
+  readonly LayersPanel layers;
+  // Estado guardado à parte: Visible do painel é falso enquanto a janela ainda não apareceu.
+  bool layersOpen;
   readonly ActionButton colorButton,stepTextButton;
   readonly Label colorLabel=Theme.Label("Cor:",9,true),stepTextLabel=Theme.Label("Fonte:",9,true);
   readonly NumberField widthInput,opacityInput,fontInput;
   readonly CheckBox fillInput;
   readonly Button fontButton,editTextButton,deleteButton;
-  static readonly string[] ToolNames={"Linha","Retângulo","Elipse","Seta","Desenho","Texto","Desfoque","Etapa","Polígono","Face"};
+  internal static readonly string[] ToolNames={"Linha","Retângulo","Elipse","Seta","Desenho","Texto","Desfoque","Etapa","Polígono","Face"};
   InlineTextEditor textEditor;Mark textTarget,textSnapshot;bool textIsNew;
   Mark polygon;
   // Vértices desfeitos do polígono/face em andamento, na ordem para Refazer.
@@ -41,6 +47,8 @@ namespace MyShot {
    for(int i=0;i<ToolNames.Length;i++){Tool t=(Tool)i;var b=Add(ToolNames[i],()=>SelectTool(t));b.Tag=t;b.Image=Theme.Icon(t.ToString(),Theme.Ink);b.ToolTipText=ToolNames[i];}
    var paste=Add("Colar imagem",PasteImage);paste.Image=Theme.Icon("clipboard-paste",Theme.Ink);paste.ToolTipText="Colar imagem por cima (Ctrl+V)";
    toolbar.Items.Add(Gap());
+   layersButton=Add("Camadas",ToggleLayers);layersButton.Image=Theme.Icon("layers",Theme.Ink);layersButton.ToolTipText="Painel Camadas (F7)";
+   toolbar.Items.Add(Gap());
    var copy=Add("Copiar",Copy);copy.Image=Theme.Icon("copy",Theme.Ink);copy.ToolTipText="Copiar imagem (Ctrl+C)";
    var save=Add("Salvar",Save);save.Tag="primary";save.Image=Theme.Icon("save",Theme.OnAccent);save.ToolTipText="Salvar imagem (Ctrl+S)";
    toolbar.Items.Add(Gap());
@@ -58,9 +66,15 @@ namespace MyShot {
    editTextButton=UI.Button("Editar texto",EditSelectedText,false);editTextButton.Margin=new Padding(0,0,10,0);optionsRow.Controls.Add(editTextButton);
    deleteButton=UI.Button("Excluir (Del)",DeleteSelected,false);optionsRow.Controls.Add(deleteButton);
 
-   // A imagem é preenchida primeiro; barra e linha de opções ficam por cima dela.
-   Controls.Add(canvas);Controls.Add(info);Controls.Add(toolbar);Controls.Add(optionsRow);
-   canvas.SendToBack();toolbar.BringToFront();optionsRow.BringToFront();
+   layersOpen=!home.Prefs.LayersHidden;layers=new LayersPanel(doc){Visible=layersOpen};
+   layers.Choose=SelectLayer;layers.ToggleHidden=ToggleHidden;layers.ToggleLocked=ToggleLocked;layers.Reorder=ReorderLayer;layers.Arrange=Arrange;layers.Delete=DeleteSelected;
+   layers.Duplicate=DuplicateLayer;layers.Rename=RenameLayer;layers.Opacity=SetLayerOpacity;
+   layers.HideButton.Click+=(s,e)=>ToggleLayers();
+   layersButton.Checked=layersOpen;
+
+   // A imagem é preenchida primeiro; barra, linha de opções e painel Camadas ficam por cima dela.
+   Controls.Add(canvas);Controls.Add(info);Controls.Add(toolbar);Controls.Add(optionsRow);Controls.Add(layers);
+   canvas.SendToBack();toolbar.BringToFront();optionsRow.BringToFront();layers.BringToFront();
    canvas.MouseDown+=Down;canvas.MouseMove+=MovePointer;canvas.MouseUp+=Up;canvas.MouseDoubleClick+=EditDoubleClick;canvas.MouseCaptureChanged+=(s,e)=>{if(polygon==null&&!canvas.Capture&&(pending!=null||moving||imageGrip>=0))CancelInteraction();};
    FormClosing+=(s,e)=>{if(dirty&&!copied&&MessageBox.Show(this,"Descartar esta captura sem salvar ou copiar?","MyShot",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)e.Cancel=true;};
    Resize+=(s,e)=>LayoutChrome();DpiChanged+=(s,e)=>LayoutChrome();
@@ -77,7 +91,16 @@ namespace MyShot {
    optionsRow.Size=new Size(optionsRow.GetPreferredSize(Size.Empty).Width,Dip(56));
    optionsRow.Location=new Point(Math.Max(8,(ClientSize.Width-optionsRow.Width)/2),toolbar.Bottom+Dip(6));
    canvas.TopInset=optionsRow.Bottom+Dip(12);
+   // Painel Camadas à direita, da altura da imagem até o rodapé; a imagem se encaixa no espaço que sobra.
+   int panelWidth=Dip(264),margin=Dip(12);
+   layers.Bounds=new Rectangle(ClientSize.Width-panelWidth-margin,canvas.TopInset,panelWidth,Math.Max(Dip(140),ClientSize.Height-info.Height-canvas.TopInset-margin));
+   canvas.RightInset=layersOpen?panelWidth+margin:0;
    canvas.Invalidate();
+  }
+  void ToggleLayers(){
+   layersOpen=!layersOpen;layers.Visible=layersOpen;layersButton.Checked=layersOpen;
+   home.Prefs.LayersHidden=!layersOpen;Store();
+   LayoutChrome();if(textEditor!=null)PlaceTextEditor();
   }
   // Espaço do tamanho de um botão entre os grupos da barra (no lugar dos traços verticais), para caber um botão novo.
   ToolStripItem Gap(){int pad=Dip(7),side=Theme.BarIconSize+2*pad;return new ToolStripLabel{AutoSize=false,Size=new Size(side,side),Margin=Padding.Empty};}
@@ -105,18 +128,22 @@ namespace MyShot {
   void SelectMove(){CancelInteraction();moveMode=true;UpdateInspector();canvas.Cursor=Cursors.Default;canvas.Focus();RefreshPreview();}
   // Mostra na linha de opções só o que a ferramenta ativa (ou o objeto selecionado, no modo Mover) usa.
   void UpdateInspector(){
-   foreach(ToolStripItem item in toolbar.Items){var button=item as ToolStripButton;if(button!=null)button.Checked=button==moveButton?moveMode:!moveMode&&button.Tag is Tool&&(Tool)button.Tag==selectedTool;}
+   foreach(ToolStripItem item in toolbar.Items){var button=item as ToolStripButton;if(button!=null&&(button==moveButton||button.Tag is Tool))button.Checked=button==moveButton?moveMode:!moveMode&&(Tool)button.Tag==selectedTool;}
    bool text=selectedTool==Tool.Text||selectedTool==Tool.Step;
    fillInput.Visible=!moveMode&&(selectedTool==Tool.Rectangle||selectedTool==Tool.Ellipse||selectedTool==Tool.Polygon||selectedTool==Tool.Face);
    PropertyVisible(fontInput,!moveMode&&text);fontButton.Visible=!moveMode&&text;
    PropertyVisible(widthInput,!moveMode&&!text);PropertyVisible(opacityInput,!moveMode&&selectedTool!=Tool.Mosaic);PropertyVisible(colorButton,!moveMode&&selectedTool!=Tool.Mosaic);
    PropertyVisible(stepTextButton,!moveMode&&selectedTool==Tool.Step);colorLabel.Text=selectedTool==Tool.Step?"Fundo:":selectedTool==Tool.Text?"Fonte:":"Cor:";
    ((Label)widthInput.Tag).Text=selectedTool==Tool.Mosaic?"Tamanho do desfoque":"Espessura (px)";
-   editTextButton.Visible=moveMode&&selectedMark!=null&&selectedMark.Tool==Tool.Text;deleteButton.Visible=moveMode&&selectedMark!=null;
-   // No modo Mover sem objeto selecionado não há opção nenhuma: a linha some em vez de ficar um retângulo vazio.
-   optionsRow.Visible=!moveMode||selectedMark!=null;
+   bool canEdit=moveMode&&Editable(selectedMark)&&selectedMark.Tool==Tool.Text,canDelete=moveMode&&selectedMark!=null&&!selectedMark.Locked;
+   editTextButton.Visible=canEdit;deleteButton.Visible=canDelete;
+   // No modo Mover a linha só tem Editar texto e Excluir: sem nenhum dos dois (nada selecionado ou camada travada),
+   // ela some em vez de ficar um retângulo vazio. (Visible dos botões é falso enquanto a linha está escondida.)
+   optionsRow.Visible=!moveMode||canEdit||canDelete;
    LayoutChrome();
   }
+  // Camada que pode ser movida e editada: visível e destravada.
+  static bool Editable(Mark m){return m!=null&&!m.Hidden&&!m.Locked;}
   static void PropertyVisible(Control control,bool visible){control.Visible=visible;var label=control.Tag as Control;if(label!=null)label.Visible=visible;}
   // A imagem da tela fica num bitmap em tamanho real reaproveitado (frame); o Canvas guarda uma cópia já reduzida para a tela.
   // "shown" é a área em que o frame mostra uma prévia ainda não confirmada (texto em edição, desfoque sendo desenhado).
@@ -149,11 +176,7 @@ namespace MyShot {
    return area;
   }
   // Área que um objeto pinta, com folga para traço, antisserrilhado e texto.
-  static Rectangle Area(Mark m){
-   if(m==null)return Rectangle.Empty;
-   var b=AnnotationGeometry.Bounds(m);float pad=4+(m.Tool==Tool.Text||m.Tool==Tool.Step?m.FontSize/2:m.Width);
-   return Rectangle.FromLTRB((int)Math.Floor(b.Left-pad),(int)Math.Floor(b.Top-pad),(int)Math.Ceiling(b.Right+pad),(int)Math.Ceiling(b.Bottom+pad));
-  }
+  static Rectangle Area(Mark m){return m==null?Rectangle.Empty:Document.Reach(m);}
   static bool Empty(Rectangle r){return r.Width<=0||r.Height<=0;}
   static Rectangle Join(Rectangle a,Rectangle b){if(Empty(a))return b;if(Empty(b))return a;return Rectangle.Union(a,b);}
   void Repaint(Rectangle? area){
@@ -171,11 +194,17 @@ namespace MyShot {
   void Decorate(){
    if(selectedMark!=null&&!doc.Marks.Contains(selectedMark)){selectedMark=null;UpdateInspector();}
    bool image=ImageSelected;
-   canvas.SelectedBounds=moveMode&&selectedMark!=null&&!image?(RectangleF?)AnnotationGeometry.Bounds(movePreview??selectedMark):null;
-   canvas.Frame=image?PictureGeometry.Corners(movePreview??selectedMark):null;
+   // Camada oculta selecionada não mostra moldura; travada mostra só o contorno, sem alças.
+   var framed=moveMode&&selectedMark!=null&&!selectedMark.Hidden?movePreview??selectedMark:null;
+   canvas.SelectedBounds=framed!=null&&!image?(RectangleF?)AnnotationGeometry.Bounds(framed):null;
+   canvas.Frame=image?PictureGeometry.Corners(framed):null;
    undo.Enabled=polygon!=null||doc.CanUndo;redo.Enabled=polygon!=null?polygonRedo.Count>0:doc.CanRedo;
-   string text=doc.Original.Width+" × "+doc.Original.Height+" px  ·  "+doc.Marks.Count+" anotações  ·  "+(image?"Imagem: arraste para mover  ·  cantos e bordas redimensionam (Alt: recorta)  ·  alça de cima gira (Shift: 15°)  ·  Del exclui":moveMode?"Mover: arraste um objeto  ·  Esc cancela":"V: selecionar e mover objetos  ·  Ctrl+V: colar imagem");
+   string text=doc.Original.Width+" × "+doc.Original.Height+" px  ·  "+doc.Marks.Count+" anotações  ·  "+(image?"Imagem: arraste para mover  ·  cantos e bordas redimensionam (Alt: recorta)  ·  alça de cima gira (Shift: 15°)  ·  Del exclui":
+    moveMode&&selectedMark!=null&&selectedMark.Hidden?"Camada oculta: clique no olho do painel Camadas para mostrar":
+    moveMode&&selectedMark!=null&&selectedMark.Locked?"Camada travada: clique no cadeado do painel Camadas para destravar":
+    moveMode?"Mover: arraste um objeto  ·  Ctrl+] e Ctrl+[ mudam a ordem das camadas  ·  Ctrl+J duplica  ·  Esc cancela":"V: selecionar e mover objetos  ·  Ctrl+V: colar imagem  ·  F7: painel Camadas");
    if(info.Text!=text)info.Text=text;
+   layers.Sync(moveMode?selectedMark:null);
   }
   // Entra no modo ao vivo: tira do frame o objeto arrastado e tudo o que está acima dele (e qualquer prévia antiga).
   // Fica de fora quando há desfoque envolvido, porque ele depende dos pixels de baixo em tamanho real.
@@ -186,7 +215,7 @@ namespace MyShot {
    int index=movePreview!=null?doc.Marks.IndexOf(selectedMark):doc.Marks.Count;
    if(index<0)return false;
    var above=new System.Collections.Generic.List<Mark>();
-   for(int i=index+1;i<doc.Marks.Count;i++){if(doc.Marks[i].Tool==Tool.Mosaic)return false;above.Add(doc.Marks[i]);}
+   for(int i=index+1;i<doc.Marks.Count;i++){var m=doc.Marks[i];if(m.Hidden)continue;if(m.Tool==Tool.Mosaic)return false;above.Add(m);}
    var hidden=shown;
    if(movePreview!=null){hidden=Join(hidden,Area(selectedMark));foreach(var m in above)hidden=Join(hidden,Area(m));}
    live=true;liveAbove=above;liveScreen=Rectangle.Empty;shown=Rectangle.Empty;
@@ -231,6 +260,26 @@ namespace MyShot {
    if(liveAbove!=null)foreach(var m in liveAbove)DrawLiveMark(g,m);
   }
   void DrawLiveMark(Graphics g,Mark m){
+   if(m.Opacity<=0)return;
+   if(m.Opacity<100){DrawLiveFaded(g,m);return;}
+   DrawLiveSolid(g,m);
+  }
+  // Camada com opacidade durante o arraste: desenhada na escala da tela numa camada à parte, que entra com a opacidade
+  // (como na exportação), só no trecho que está sendo pintado.
+  void DrawLiveFaded(Graphics g,Mark m){
+   var world=g.Transform;
+   var screen=Rectangle.Intersect(Rectangle.Intersect(canvas.ToScreen(Area(m)),canvas.View),canvas.ToScreen(Rectangle.Ceiling(g.VisibleClipBounds)));
+   if(screen.Width<=0||screen.Height<=0){world.Dispose();return;}
+   using(world)using(var layer=new Bitmap(screen.Width,screen.Height,PixelFormat.Format32bppPArgb)){
+    using(var lg=Graphics.FromImage(layer)){lg.Transform=world;lg.TranslateTransform(-screen.X,-screen.Y,MatrixOrder.Append);DrawLiveSolid(lg,m);}
+    Document.Fade(layer,m.Opacity/100f);
+    var state=g.Save();
+    g.ResetTransform();g.InterpolationMode=InterpolationMode.NearestNeighbor;g.PixelOffsetMode=PixelOffsetMode.Half;
+    g.DrawImage(layer,new Rectangle(screen.X,screen.Y,screen.Width,screen.Height),0,0,screen.Width,screen.Height,GraphicsUnit.Pixel);
+    g.Restore(state);
+   }
+  }
+  void DrawLiveSolid(Graphics g,Mark m){
    if(m.Tool==Tool.Image&&m.Picture!=null){LivePicture picture;if(livePictures.TryGetValue(m.Picture,out picture)&&picture.Small!=null)Document.DrawMark(g,m,picture.Small,picture.Scale);else Document.DrawMark(g,m,m.Picture,1);return;}
    Document.DrawMark(g,m);
   }
@@ -283,24 +332,31 @@ namespace MyShot {
    CancelInteraction();selectedMark=mark;UpdateInspector();RefreshPreview();EditSelectedText();
   }
   void EditSelectedText(){
-   if(selectedMark==null||selectedMark.Tool!=Tool.Text)return;
+   if(!Editable(selectedMark)||selectedMark.Tool!=Tool.Text)return;
    StartTextEdit(selectedMark,false);
   }
   void DeleteSelected(){
-   if(selectedMark==null)return;CancelInteraction();var area=Area(selectedMark);if(doc.Delete(selectedMark))ChangedIn(area);canvas.Focus();canvas.Cursor=Cursors.Default;
+   if(selectedMark==null||selectedMark.Locked)return;CancelInteraction();var area=Area(selectedMark);if(doc.Delete(selectedMark))ChangedIn(area);canvas.Focus();canvas.Cursor=Cursors.Default;
   }
-  void History(bool forward){if(polygon!=null){StepPolygon(forward);return;}if(textEditor!=null)textEditor.Confirm();CancelInteraction();if(forward)doc.Redo();else doc.Undo();Changed();}
+  void History(bool forward){if(polygon!=null){StepPolygon(forward);return;}if(textEditor!=null)textEditor.Confirm();CancelInteraction();if(forward)doc.Redo();else doc.Undo();UpdateInspector();Changed();}
   void Save(){if(textEditor!=null)textEditor.Confirm();if(moving||pending!=null||imageGrip>=0)CommitInteraction();using(var dialog=new SaveFileDialog{Filter=KeepsTransparency?"PNG (*.png)|*.png":"PNG (*.png)|*.png|JPEG (*.jpg)|*.jpg|Bitmap (*.bmp)|*.bmp",FilterIndex=KeepsTransparency?1:home.Prefs.Format=="jpg"?2:home.Prefs.Format=="bmp"?3:1,InitialDirectory=home.Prefs.Folder,FileName="MyShot-"+DateTime.Now.ToString("yyyyMMdd-HHmmss"),AddExtension=true,OverwritePrompt=true}){if(dialog.ShowDialog(this)!=DialogResult.OK)return;try{doc.Save(dialog.FileName);dirty=false;Close();}catch(Exception e){UI.Error(this,e);}}}
   void Copy(){if(textEditor!=null)textEditor.Confirm();if(moving||pending!=null||imageGrip>=0)CommitInteraction();try{using(var bitmap=doc.Render(null)){var data=new DataObject();data.SetData(DataFormats.Bitmap,true,bitmap);Clipboard.SetDataObject(data,true,5,100);}copied=true;Close();}catch(Exception e){UI.Error(this,e);}}
   protected override bool ProcessCmdKey(ref Message msg,Keys key){
    if(polygon!=null){if(key==Keys.Enter){FinishPolygon();return true;}if(key==Keys.Escape){CancelPolygon();return true;}}
    if(textEditor!=null){if(key==Keys.Escape){textEditor.Cancel();return true;}if(key==(Keys.Control|Keys.Enter)){textEditor.Confirm();return true;}return base.ProcessCmdKey(ref msg,key);}
+   // Renomeando uma camada: as teclas são da caixa de texto (Enter confirma, Esc cancela, Ctrl+Z desfaz a digitação).
+   if(layers.Renaming)return base.ProcessCmdKey(ref msg,key);
+   if(key==Keys.F7){ToggleLayers();return true;}
+   if(key==(Keys.Control|Keys.J)&&!(ActiveControl is TextBoxBase)){DuplicateLayer();return true;}
+   if(key==Keys.F2&&layersOpen&&moveMode&&selectedMark!=null){layers.BeginRename(selectedMark);return true;}
+   // Ordem das camadas como no Photoshop: Ctrl+] sobe, Ctrl+[ desce, com Shift vai para a frente ou para trás.
+   if((key&Keys.Control)!=0&&(key&Keys.Alt)==0&&!(ActiveControl is TextBoxBase)){char c=Layers.KeyChar(key);if(c=='['||c==']'){bool shift=(key&Keys.Shift)!=0;Arrange(c==']'?(shift?2:1):(shift?-2:-1));return true;}}
    if(key==(Keys.Control|Keys.S)){Save();return true;}if(key==(Keys.Control|Keys.C)){Copy();return true;}
    if(key==(Keys.Control|Keys.V)&&!(ActiveControl is TextBoxBase)&&!(ActiveControl is UpDownBase)){PasteImage();return true;}
    if(key==(Keys.Control|Keys.Z)){History(false);return true;}if(key==(Keys.Control|Keys.Y)||key==(Keys.Control|Keys.Shift|Keys.Z)){History(true);return true;}
    if(key==Keys.V&&!(ActiveControl is TextBoxBase)&&!(ActiveControl is UpDownBase)){SelectMove();return true;}
-   if(key==Keys.Delete&&moveMode&&selectedMark!=null&&!(ActiveControl is TextBoxBase)&&!(ActiveControl is UpDownBase)){DeleteSelected();return true;}
-   if(moveMode&&selectedMark!=null&&canvas.Focused){Keys code=key&Keys.KeyCode;Keys modifiers=key&Keys.Modifiers;if((modifiers==Keys.None||modifiers==Keys.Shift)&&(code==Keys.Left||code==Keys.Right||code==Keys.Up||code==Keys.Down)){if(moving)CommitInteraction();int step=modifiers==Keys.Shift?10:1;var delta=new Point(code==Keys.Left?-step:code==Keys.Right?step:0,code==Keys.Up?-step:code==Keys.Down?step:0);var before=Area(selectedMark);if(doc.Move(selectedMark,delta))ChangedIn(Join(before,Area(selectedMark)));return true;}}
+   if(key==Keys.Delete&&moveMode&&selectedMark!=null&&!(ActiveControl is TextBoxBase)&&!(ActiveControl is UpDownBase)&&!(ActiveControl is NumberField)){DeleteSelected();return true;}
+   if(moveMode&&selectedMark!=null&&canvas.Focused){Keys code=key&Keys.KeyCode;Keys modifiers=key&Keys.Modifiers;if((modifiers==Keys.None||modifiers==Keys.Shift)&&(code==Keys.Left||code==Keys.Right||code==Keys.Up||code==Keys.Down)){if(!Editable(selectedMark))return true;if(moving)CommitInteraction();int step=modifiers==Keys.Shift?10:1;var delta=new Point(code==Keys.Left?-step:code==Keys.Right?step:0,code==Keys.Up?-step:code==Keys.Down?step:0);var before=Area(selectedMark);if(doc.Move(selectedMark,delta))ChangedIn(Join(before,Area(selectedMark)));return true;}}
    if(key==Keys.Escape){
     if(pending!=null||moving||imageGrip>=0)CancelInteraction();
     else if(selectedMark!=null){selectedMark=null;UpdateInspector();RefreshPreview();}
@@ -317,16 +373,63 @@ namespace MyShot {
   protected override void Dispose(bool disposing){if(disposing){Theme.DisposeImages(this);doc.Dispose();if(canvas.Image!=null){canvas.Image.Dispose();canvas.Image=null;}}base.Dispose(disposing);}
   // Colar imagem: entra por cima de tudo, centralizada, já selecionada para mover, redimensionar e girar.
   void PasteImage(){
-   if(textEditor!=null)textEditor.Confirm();
-   if(polygon!=null)CancelPolygon();
-   if(moving||pending!=null||imageGrip>=0)CommitInteraction();
+   FinishInteraction();
    var picture=ClipboardPicture.Read();
    if(picture==null){info.Text="Nada para colar: copie uma imagem ou um print e tente de novo.";return;}
    var mark=new Mark{Tool=Tool.Image,Picture=picture,PictureSize=PictureGeometry.Fit(picture.Size,doc.Original.Size),A=new Point(doc.Original.Width/2,doc.Original.Height/2)};mark.B=mark.A;
    doc.Add(mark);
    moveMode=true;selectedMark=mark;movePreview=null;UpdateInspector();canvas.Cursor=Cursors.Default;canvas.Focus();ChangedIn(Area(mark));
   }
-  bool ImageSelected{get{return moveMode&&selectedMark!=null&&selectedMark.Tool==Tool.Image;}}
+  bool ImageSelected{get{return moveMode&&Editable(selectedMark)&&selectedMark.Tool==Tool.Image;}}
+  // Termina o que estiver em andamento (texto, polígono, arraste) antes de um comando que muda o documento por fora da imagem.
+  void FinishInteraction(){
+   if(textEditor!=null)textEditor.Confirm();
+   if(polygon!=null)CancelPolygon();
+   if(moving||pending!=null||imageGrip>=0)CommitInteraction();
+  }
+  // Painel Camadas. Escolher uma camada a seleciona na imagem (modo Mover); o Fundo tira a seleção.
+  void SelectLayer(Mark mark){
+   FinishInteraction();
+   if(mark!=null&&!doc.Marks.Contains(mark))return;
+   if(mark!=null){moveMode=true;canvas.Cursor=Cursors.Default;}
+   selectedMark=mark;movePreview=null;UpdateInspector();canvas.Focus();RefreshPreview();
+  }
+  void ToggleHidden(Mark mark){
+   FinishInteraction();
+   if(mark!=null&&doc.SetHidden(mark,!mark.Hidden)){UpdateInspector();ChangedIn(Area(mark));}
+  }
+  // Travar não muda a imagem: só o que pode ser feito com a camada (e a moldura, que perde as alças).
+  void ToggleLocked(Mark mark){
+   FinishInteraction();
+   if(mark!=null&&doc.SetLocked(mark,!mark.Locked)){UpdateInspector();RefreshPreview();}
+  }
+  // Só muda o que a camada cobre: a sobreposição com as camadas por onde ela passou.
+  void ReorderLayer(Mark mark,int index){
+   FinishInteraction();
+   if(mark!=null&&doc.Reorder(mark,index))ChangedIn(Area(mark));
+  }
+  // Ctrl+J: cópia logo acima, no mesmo lugar, já selecionada (para arrastar para o lado).
+  void DuplicateLayer(){
+   if(!moveMode||selectedMark==null)return;
+   FinishInteraction();
+   var copy=doc.Duplicate(selectedMark);if(copy==null)return;
+   selectedMark=copy;movePreview=null;UpdateInspector();ChangedIn(Area(copy));
+  }
+  void RenameLayer(Mark mark,string name){
+   if(mark!=null&&doc.Rename(mark,name))UpdateInspector();
+  }
+  void SetLayerOpacity(Mark mark,int opacity){
+   if(mark==null||mark.Locked)return;
+   FinishInteraction();
+   if(doc.SetOpacity(mark,opacity))ChangedIn(Area(mark));
+  }
+  // +1 sobe, -1 desce, +2 vai para a frente, -2 vai para trás.
+  void Arrange(int step){
+   if(!moveMode||selectedMark==null)return;
+   FinishInteraction();
+   int index=doc.Marks.IndexOf(selectedMark);if(index<0)return;
+   ReorderLayer(selectedMark,step==2?doc.Marks.Count-1:step==-2?0:index+step);
+  }
   // Alças da imagem colada: 0 a 3 cantos, 4 a 7 meio das bordas (cima, direita, baixo, esquerda), RotateGrip a alça de girar.
   const int RotateGrip=8;
   int ImageGripAt(Point location){
@@ -380,7 +483,7 @@ namespace MyShot {
   // Um vértice novo se encaixa num vértice de face já criada, para as faces formarem um sólido juntas.
   Point SnapToFaceVertex(Point p){
    float tol=HitTolerance();
-   foreach(var mark in doc.Marks)if(mark.Tool==Tool.Face)foreach(var v in mark.Points)if(Math.Abs(p.X-v.X)<=tol&&Math.Abs(p.Y-v.Y)<=tol)return v;
+   foreach(var mark in doc.Marks)if(mark.Tool==Tool.Face&&!mark.Hidden)foreach(var v in mark.Points)if(Math.Abs(p.X-v.X)<=tol&&Math.Abs(p.Y-v.Y)<=tol)return v;
    return p;
   }
   // Edição de texto no lugar: a caixa e a barra flutuante ficam sobre a anotação, com preview ao vivo.
@@ -401,7 +504,7 @@ namespace MyShot {
    var view=canvas.View;float sx=view.Width/(float)doc.Original.Width,sy=view.Height/(float)doc.Original.Height;
    RectangleF r=AnnotationGeometry.Bounds(textTarget);
    int width=Math.Max(Math.Max(300,(int)(r.Width*sx)+40),textEditor.BarWidth+8),height=textEditor.InputTop+Math.Max(64,(int)(r.Height*sy)+12);
-   int x=Math.Max(8,Math.Min(view.X+(int)(r.X*sx),ClientSize.Width-width-8));
+   int x=Math.Max(8,Math.Min(view.X+(int)(r.X*sx),canvas.Width-canvas.RightInset-width-8));
    int y=Math.Max(8,view.Y+(int)(r.Y*sy)-textEditor.InputTop);
    textEditor.SetScale(sx);
    textEditor.Bounds=new Rectangle(x,y,width,height);

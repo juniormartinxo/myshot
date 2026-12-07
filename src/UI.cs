@@ -209,7 +209,9 @@ namespace MyShot {
   }
   // Espaço reservado no topo para a barra flutuante do editor, sem cobrir a imagem.
   internal int TopInset=16;
-  internal Rectangle View {get{return Image==null?Rectangle.Empty:Geometry.Fit(Image.Size,Rectangle.FromLTRB(16,TopInset,ClientRectangle.Width-16,ClientRectangle.Height-16));}}
+  // Espaço reservado à direita para o painel Camadas do editor (zero com o painel escondido).
+  internal int RightInset;
+  internal Rectangle View {get{return Image==null?Rectangle.Empty:Geometry.Fit(Image.Size,Rectangle.FromLTRB(16,TopInset,Math.Max(17,ClientRectangle.Width-16-RightInset),ClientRectangle.Height-16));}}
   internal Canvas(){DoubleBuffered=true;BackColor=Theme.Canvas;Dock=DockStyle.Fill;Cursor=Cursors.Cross;ResizeRedraw=true;TabStop=true;AccessibleName="Imagem capturada, área de anotação";AccessibleRole=AccessibleRole.Graphic;}
   void DropDisplay(){if(display!=null){display.Dispose();display=null;}displayStale=true;}
   // A imagem real mudou: sem área, refaz a cópia reduzida inteira; com área (coordenadas da imagem), só aquele trecho.
