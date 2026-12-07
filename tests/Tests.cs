@@ -33,6 +33,21 @@ namespace MyShot {
    PictureGeometry.Scale(m,2,new PointF(150,75),8,out center,out size);Check(size.Height==8&&size.Width==16,"pasted image cannot shrink below the minimum side");
    Check(PictureGeometry.Rotation(Point.Empty,new PointF(10,0),false)==90&&PictureGeometry.Rotation(Point.Empty,new PointF(0,-10),false)==0&&PictureGeometry.Rotation(Point.Empty,new PointF(10,1),true)==90,"rotation handle angle follows the mouse and snaps to 15 degrees");
    m.Angle=90;Check(PictureGeometry.Contains(m,new PointF(200,140),0)&&!PictureGeometry.Contains(m,new PointF(240,100),0),"rotated pasted image is hit by its rotated shape");
+   using(var picture=TestPicture(100,50)){
+    var c=new Mark{Tool=Tool.Image,Picture=picture,A=new Point(200,100),PictureSize=new SizeF(100,50)};RectangleF area;
+    PictureGeometry.CropTo(c,2,new PointF(230,115),8,out center,out size,out area);
+    Check(size==new SizeF(80,40)&&area==new RectangleF(0,0,80,40)&&center==new Point(190,95),"Alt + bottom-right corner crops right and bottom keeping the top-left in place");
+    PictureGeometry.CropTo(c,0,new PointF(170,85),8,out center,out size,out area);
+    Check(size==new SizeF(80,40)&&area==new RectangleF(20,10,80,40)&&center==new Point(210,105),"Alt + top-left corner crops left and top keeping the bottom-right in place");
+    PictureGeometry.CropTo(c,2,new PointF(1000,1000),8,out center,out size,out area);Check(size==new SizeF(100,50)&&area==new RectangleF(0,0,100,50),"crop cannot grow beyond the original picture");
+    PictureGeometry.CropTo(c,5,new PointF(230,140),8,out center,out size,out area);
+    Check(size==new SizeF(80,50)&&area==new RectangleF(0,0,80,50)&&center==new Point(190,100),"Alt + right edge handle crops only the right side");
+    PictureGeometry.CropTo(c,4,new PointF(0,85),8,out center,out size,out area);
+    Check(size==new SizeF(100,40)&&area==new RectangleF(0,10,100,40)&&center==new Point(200,105),"Alt + top edge handle crops only the top side");
+    PictureGeometry.Scale(c,6,new PointF(500,175),8,out center,out size);
+    Check(size==new SizeF(200,100)&&center==new Point(200,125),"bottom edge handle scales proportionally keeping the top edge in place");
+    c.PictureSize=new SizeF(200,100);PictureGeometry.CropTo(c,2,new PointF(200,100),8,out center,out size,out area);Check(size==new SizeF(100,50)&&area==new RectangleF(0,0,50,25),"crop of a scaled image keeps its scale");
+   }
    var fit=PictureGeometry.Fit(new Size(2000,1000),new Size(640,400));Check(fit.Width<=576&&Math.Abs(fit.Width/fit.Height-2)<.01&&PictureGeometry.Fit(new Size(80,60),new Size(640,400))==new SizeF(80,60),"large pasted images shrink to fit, small ones keep their size");
    using(var doc=new Document(source)){
     var picture=TestPicture(61,41);var mark=new Mark{Tool=Tool.Image,Picture=picture,PictureSize=new SizeF(61,41),A=new Point(320,200)};mark.B=mark.A;
@@ -46,7 +61,14 @@ namespace MyShot {
       doc.Undo();using(var undone=doc.Render(null))Check(mark.A==new Point(320,200)&&mark.PictureSize==new SizeF(61,41)&&mark.Angle==0&&Same(placed,undone),"one undo restores position, size and rotation");
       Check(!doc.Place(mark,mark.A,mark.PictureSize,mark.Angle)&&doc.CanRedo,"unchanged placement keeps redo");
       doc.Redo();Check(mark.Angle==30&&mark.PictureSize==new SizeF(122,82),"redo reapplies the transformation");
-      doc.Undo();doc.Undo();using(var removed=doc.Render(null))Check(doc.Marks.Count==0&&Same(empty,removed),"undoing the paste removes the image");
+      doc.Undo();
+      Check(doc.Place(mark,mark.A,new SizeF(40,21),0,new RectangleF(10,10,40,21)),"pasted image can be cropped");
+      using(var cropped=doc.Render(null)){
+       var cropOrigin=PictureGeometry.ExactOrigin(mark);bool cropExact=true;for(int y=0;y<21;y++)for(int x=0;x<40;x++)if(cropped.GetPixel(cropOrigin.X+x,cropOrigin.Y+y)!=picture.GetPixel(10+x,10+y))cropExact=false;
+       Check(cropExact&&cropped.GetPixel(cropOrigin.X-1,cropOrigin.Y+5)==empty.GetPixel(cropOrigin.X-1,cropOrigin.Y+5),"cropped image shows only the kept area, pixel for pixel");
+      }
+      doc.Undo();using(var uncropped=doc.Render(null))Check(mark.Crop.IsEmpty&&Same(placed,uncropped),"undo restores the uncropped image");
+      doc.Undo();using(var removed=doc.Render(null))Check(doc.Marks.Count==0&&Same(empty,removed),"undoing the paste removes the image");
      }
     }
    }
@@ -58,6 +80,18 @@ namespace MyShot {
     Check(doc.Marks.Count==1&&doc.Marks[0].Tool==Tool.Image&&doc.Marks[0].PictureSize==new SizeF(80,60),"Ctrl+V pastes the clipboard image over the capture at original size");
     Check(canvas.Frame!=null&&canvas.SelectedBounds==null,"pasted image is selected with resize and rotate handles");
     var mark=doc.Marks[0];PointF knob;var frame=canvas.ScreenFrame(out knob);
+    Editor.Modifiers=()=>Keys.Alt;
+    try{var bottomRight=Point.Round(frame[2]);var inward=new Point(bottomRight.X-20,bottomRight.Y-15);Mouse(canvas,"Down",bottomRight);Mouse(canvas,"Move",inward);Mouse(canvas,"Up",inward);}
+    finally{Editor.Modifiers=()=>Control.ModifierKeys;}
+    Check(mark.PictureSize.Width<80&&mark.PictureSize.Height<60&&mark.Crop.X==0&&mark.Crop.Y==0&&Math.Abs(mark.Crop.Width-mark.PictureSize.Width)<.01,"Alt + corner drag crops the pasted image without scaling it");
+    Key(editor,Keys.Control|Keys.Z);Check(mark.PictureSize==new SizeF(80,60)&&mark.Crop.IsEmpty,"undo restores the uncropped pasted image");
+    var handles=canvas.ScreenHandles(out knob);Check(handles.Length==8,"pasted image shows handles on corners and on the middle of each edge");
+    Editor.Modifiers=()=>Keys.Alt;
+    try{var rightEdge=Point.Round(handles[5]);var inward=new Point(rightEdge.X-25,rightEdge.Y+40);Mouse(canvas,"Down",rightEdge);Mouse(canvas,"Move",inward);Mouse(canvas,"Up",inward);}
+    finally{Editor.Modifiers=()=>Control.ModifierKeys;}
+    Check(mark.PictureSize.Width<80&&mark.PictureSize.Height==60&&mark.Crop.Height==60&&mark.Crop.X==0,"Alt + right edge handle crops only the right side in the editor");
+    Key(editor,Keys.Control|Keys.Z);
+    frame=canvas.ScreenFrame(out knob);
     var corner=Point.Round(frame[2]);var outward=new Point(corner.X+40,corner.Y+30);
     Mouse(canvas,"Down",corner);Mouse(canvas,"Move",outward);Check(mark.PictureSize==new SizeF(80,60),"resize preview does not commit before release");Mouse(canvas,"Up",outward);
     Check(mark.PictureSize.Width>80&&Math.Abs(mark.PictureSize.Width/mark.PictureSize.Height-80f/60)<.01,"dragging a corner enlarges the pasted image keeping proportion");
@@ -67,11 +101,103 @@ namespace MyShot {
     var before=mark.A;var inside=Point.Round(middle);var dragged=new Point(inside.X-30,inside.Y-20);
     Mouse(canvas,"Down",inside);Mouse(canvas,"Move",dragged);Mouse(canvas,"Up",dragged);
     Check(mark.A!=before,"dragging inside moves the pasted image");
+    using(var full=doc.Render(null))Check(Same(full,canvas.Image),"partial repaints keep the editor image identical to a full render");
     Key(editor,Keys.Control|Keys.Z);Check(mark.A==before&&Math.Abs(mark.Angle-90)<1.5,"undo reverts only the move");
     Key(editor,Keys.Control|Keys.Z);Check(mark.Angle==0&&mark.PictureSize.Width>80,"undo reverts only the rotation");
     Key(editor,Keys.Control|Keys.Z);Check(mark.PictureSize==new SizeF(80,60),"undo reverts only the resize");
     Key(editor,Keys.Control|Keys.Z);Check(doc.Marks.Count==0,"undo removes the pasted image");
     Clipboard.Clear();
+   }
+  }
+  // O editor redesenha só a área que muda; o resultado tem de ser idêntico a redesenhar tudo, inclusive com desfoque por cima.
+  static void PartialRendering(Bitmap source){
+   using(var doc=new Document(source)){
+    var box=new Mark{Tool=Tool.Rectangle,A=new Point(60,60),B=new Point(200,160),Color=Color.Orange,Width=6,Filled=true};
+    var blur=new Mark{Tool=Tool.Mosaic,A=new Point(150,100),B=new Point(330,260),Width=6};
+    var text=new Mark{Tool=Tool.Text,A=new Point(90,200),B=new Point(90,200),Text="Prévia parcial",FontSize=28,Color=Color.Blue};
+    doc.Add(box);doc.Add(blur);doc.Add(text);
+    using(var frame=doc.Render(null)){
+     var before=Rectangle.Inflate(Rectangle.Round(AnnotationGeometry.Bounds(box)),8,8);doc.Move(box,new Point(70,50));var after=Rectangle.Inflate(Rectangle.Round(AnnotationGeometry.Bounds(box)),8,8);
+     var drawn=doc.RenderInto(frame,Rectangle.Union(before,after),null);
+     using(var full=doc.Render(null))Check(Same(full,frame)&&drawn.Contains(Rectangle.FromLTRB(150,100,331,261)),"rendering only the changed region matches a full render, blur included");
+    }
+   }
+  }
+  // Imagem colada girada e redimensionada: desenho próprio, idêntico em trechos e inteiro, com cor e transparência corretas.
+  static void PictureResampling(Bitmap source){
+   foreach(var size in new[]{new SizeF(61,37),new SizeF(140,80),new SizeF(310,170)})
+   using(var doc=new Document(source)){
+    var picture=new Bitmap(140,80,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+    using(var g=Graphics.FromImage(picture))g.Clear(Color.FromArgb(255,20,120,220));
+    for(int y=0;y<80;y++)for(int x=0;x<20;x++)picture.SetPixel(x,y,Color.FromArgb(0,0,0,0));
+    var m=new Mark{Tool=Tool.Image,Picture=picture,A=new Point(200,150),PictureSize=size,Angle=23};
+    doc.Add(m);
+    using(var whole=doc.Render(null))using(var pieces=new Bitmap(source.Width,source.Height,System.Drawing.Imaging.PixelFormat.Format32bppArgb)){
+     for(int y=0;y<source.Height;y+=37)for(int x=0;x<source.Width;x+=53)doc.RenderInto(pieces,new Rectangle(x,y,53,37),null);
+     Check(Same(whole,pieces),"rotated and resized pasted image renders the same in pieces and whole ("+size.Width+"x"+size.Height+")");
+     // Ponto à direita do centro, dentro da parte opaca da imagem; e ponto na faixa transparente, onde a captura aparece.
+     var inside=PictureGeometry.ToWorld(m.A,m.Angle,new PointF(size.Width*.25f,0));var clear=PictureGeometry.ToWorld(m.A,m.Angle,new PointF(-size.Width*.45f,0));
+     var c=whole.GetPixel((int)inside.X,(int)inside.Y);var under=source.GetPixel((int)clear.X,(int)clear.Y);var shown=whole.GetPixel((int)clear.X,(int)clear.Y);
+     Check(Math.Abs(c.R-20)<=2&&Math.Abs(c.G-120)<=2&&Math.Abs(c.B-220)<=2&&c.A==255&&under.ToArgb()==shown.ToArgb(),"resampled pasted image keeps its color and its transparent parts ("+size.Width+"x"+size.Height+")");
+    }
+   }
+  }
+  // O trabalho dividido entre núcleos não pode deixar uma pintura entrar no meio (com bitmaps travados por LockBits).
+  static void WorkersDoNotPump(){
+   using(var form=new Form{ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,Location=new Point(-2000,-2000)}){
+    form.Show();Application.DoEvents();
+    int during=0;bool inside=false;form.Paint+=(s,e)=>{if(inside)during++;};
+    int ui=System.Threading.Thread.CurrentThread.ManagedThreadId,total=0;
+    for(int round=0;round<20;round++){
+     form.Invalidate();inside=true;
+     Workers.For(64,i=>{int ms=System.Threading.Thread.CurrentThread.ManagedThreadId==ui?1:15;var start=DateTime.UtcNow;while((DateTime.UtcNow-start).TotalMilliseconds<ms){}System.Threading.Interlocked.Increment(ref total);});
+     inside=false;Application.DoEvents();
+    }
+    Check(during==0&&total==20*64,"work split across cores runs every item without letting a paint in mid-drawing");
+   }
+   bool thrown=false;
+   try{Workers.For(100,i=>{if(i==57)throw new InvalidOperationException("falha");});}catch(InvalidOperationException e){thrown=e.Message=="falha";}
+   Check(thrown,"an error inside split work reaches the caller");
+  }
+  static void BoxDownscale(){
+   using(var source=new Bitmap(4,2,System.Drawing.Imaging.PixelFormat.Format32bppArgb))using(var target=new Bitmap(2,1,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+    for(int y=0;y<2;y++){source.SetPixel(0,y,Color.Red);source.SetPixel(1,y,Color.Red);source.SetPixel(2,y,Color.White);source.SetPixel(3,y,Color.FromArgb(0,0,0,0));}
+    Downscale.Box(source,target,new Rectangle(0,0,2,1),.5,.5);
+    var red=target.GetPixel(0,0);var half=target.GetPixel(1,0);
+    Check(red.ToArgb()==Color.Red.ToArgb()&&half.A>=127&&half.A<=128&&half.R>=254,"area-average downscale averages colors and keeps transparency");
+   }
+   using(var source=TestPicture(301,203))using(var whole=new Bitmap(111,75,System.Drawing.Imaging.PixelFormat.Format32bppPArgb))using(var pieces=new Bitmap(111,75,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+    double sx=111/301.0,sy=75/203.0;
+    Downscale.Box(source,whole,new Rectangle(0,0,111,75),sx,sy);
+    Downscale.Box(source,pieces,new Rectangle(0,0,50,40),sx,sy);Downscale.Box(source,pieces,new Rectangle(50,0,61,40),sx,sy);Downscale.Box(source,pieces,new Rectangle(0,40,111,35),sx,sy);
+    Check(Same(whole,pieces),"downscaling in pieces matches downscaling the whole image, without seams");
+   }
+  }
+  static void DragSpeed(string output){
+   using(var big=new Bitmap(5360,1440,System.Drawing.Imaging.PixelFormat.Format32bppArgb)){
+    using(var g=Graphics.FromImage(big))using(var brush=new System.Drawing.Drawing2D.LinearGradientBrush(new Point(0,0),new Point(700,500),Color.SteelBlue,Color.Wheat))g.FillRectangle(brush,0,0,big.Width,big.Height);
+    using(var home=new Home())using(var editor=new Editor(big,home)){
+     editor.Show();editor.Size=new Size(1400,800);Application.DoEvents();var canvas=Find<Canvas>(editor);canvas.Refresh();
+     ToolButton(editor,"Retângulo");Mouse(canvas,"Down",OnCanvas(canvas,new Point(800,300)));
+     var clock=System.Diagnostics.Stopwatch.StartNew();
+     for(int i=1;i<=30;i++){Mouse(canvas,"Move",OnCanvas(canvas,new Point(800+i*40,300+i*20)));canvas.Refresh();}
+     double perFrame=clock.Elapsed.TotalMilliseconds/30;
+     Mouse(canvas,"Up",OnCanvas(canvas,new Point(2000,900)));
+     Console.WriteLine("OBSERVED drag frame on 5360x1440 capture: "+perFrame.ToString("0.0")+" ms");
+     Check(perFrame<60,"dragging on a large capture repaints quickly");
+     // Arrastar o objeto de baixo de uma pilha: ao soltar, a imagem da tela tem de ser igual à exportada (ordem das camadas inclusive).
+     var doc=(Document)typeof(Editor).GetField("doc",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(editor);
+     ToolButton(editor,"Elipse");Mouse(canvas,"Down",OnCanvas(canvas,new Point(1500,600)));Mouse(canvas,"Move",OnCanvas(canvas,new Point(2600,1200)));Mouse(canvas,"Up",OnCanvas(canvas,new Point(2600,1200)));
+     Key(editor,Keys.V);var grab=OnCanvas(canvas,new Point(1000,400));Mouse(canvas,"Down",grab);
+     clock.Restart();
+     for(int i=1;i<=30;i++){Mouse(canvas,"Move",new Point(grab.X+i*8,grab.Y+i*4));canvas.Refresh();}
+     double movePerFrame=clock.Elapsed.TotalMilliseconds/30;
+     Mouse(canvas,"Up",new Point(grab.X+240,grab.Y+120));
+     Console.WriteLine("OBSERVED move frame on 5360x1440 capture: "+movePerFrame.ToString("0.0")+" ms");
+     Check(doc.Marks.Count==2&&doc.Marks[0].A!=new Point(800,300),"the bottom object of a stack can be dragged");
+     using(var full=doc.Render(null))Check(Same(full,canvas.Image),"after a live drag the editor image matches the export, layer order included");
+     Check(movePerFrame<60,"moving a large object on a large capture repaints quickly");
+    }
    }
   }
   static void Editing(Bitmap source,string output){
@@ -156,8 +282,12 @@ namespace MyShot {
      using(var after=doc.Render(null))Check(Same(before,after)&&mark.A==original,"style popover toggles preserve annotations and exported pixels");
     }
     Check(Find<NumberField>(editor).Visible,"style popover shows numeric inputs for the active tool");
-    Key(editor,Keys.V);Point hit=OnCanvas(canvas,new Point(180,170));Mouse(canvas,"Down",hit);Mouse(canvas,"Up",hit);Check(canvas.SelectedBounds.HasValue,"object remains selectable after repeated panel layout changes");
-    Find<Button>(editor,"Excluir (Del)").PerformClick();Check(doc.Marks.Count==0,"style popover deletes the selected object");Key(editor,Keys.Control|Keys.Z);Check(doc.Marks.Count==1,"collapsed-rail deletion can be undone");
+    var row=(Control)typeof(Editor).GetField("optionsRow",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(editor);int imageTop=canvas.View.Top;
+    Check(row.Visible,"options bar shows while a drawing tool is active");
+    Key(editor,Keys.V);Check(!row.Visible&&canvas.View.Top==imageTop,"options bar hides in move mode with nothing selected, without shifting the image");
+    Point hit=OnCanvas(canvas,new Point(180,170));Mouse(canvas,"Down",hit);Mouse(canvas,"Up",hit);Check(canvas.SelectedBounds.HasValue,"object remains selectable after repeated panel layout changes");
+    Check(row.Visible&&canvas.View.Top==imageTop,"options bar returns when an object is selected");
+    Find<Button>(editor,"Excluir (Del)").PerformClick();Check(doc.Marks.Count==0,"style popover deletes the selected object");Check(!row.Visible,"options bar hides again after the selected object is deleted");Key(editor,Keys.Control|Keys.Z);Check(doc.Marks.Count==1,"collapsed-rail deletion can be undone");
     ToolButton(editor,"Texto");TextModal(()=>Mouse(canvas,"Down",OnCanvas(canvas,new Point(350,80))),dialog=>{dialog.Box.Text="Texto";dialog.Confirm();});Key(editor,Keys.V);
     hit=OnCanvas(canvas,new Point(360,90));Mouse(canvas,"Down",hit);Mouse(canvas,"Up",hit);
     TextModal(()=>Find<Button>(editor,"Editar texto").PerformClick(),dialog=>{dialog.Box.Text="Texto atualizado";dialog.Confirm();});
@@ -383,6 +513,11 @@ namespace MyShot {
      source.Save(Path.Combine(output,"fixture.png"));
      Movement(source,output);
      ImagePaste(source,output);
+     PartialRendering(source);
+     PictureResampling(source);
+     WorkersDoNotPump();
+     BoxDownscale();
+     DragSpeed(output);
      Editing(source,output);
      SidebarFlow(source,output);
      using(var doc=new Document(source)){

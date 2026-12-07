@@ -91,6 +91,9 @@ namespace MyShot {
   internal Bitmap Picture;
   internal SizeF PictureSize;
   internal float Angle;
+  // Recorte da imagem colada, em pixels da imagem de origem. Vazio = imagem inteira.
+  internal RectangleF Crop;
+  internal RectangleF Source {get{return Crop.IsEmpty&&Picture!=null?new RectangleF(0,0,Picture.Width,Picture.Height):Crop;}}
   internal Rectangle Rect { get { return Geometry.Between(A,B); } }
   internal Mark Translated(Point delta){var copy=(Mark)MemberwiseClone();copy.Points=new List<Point>(Points);copy.Translate(delta);return copy;}
   internal void Translate(Point delta){A.Offset(delta);B.Offset(delta);for(int i=0;i<Points.Count;i++){var p=Points[i];p.Offset(delta);Points[i]=p;}}
@@ -143,14 +146,15 @@ namespace MyShot {
     Redo=()=>apply(text,color,family,size,bold,origin)});
    return true;
   }
-  // Posição, tamanho e rotação de uma imagem colada mudam juntos e voltam com um único Desfazer.
-  internal bool Place(Mark mark,Point center,SizeF size,float angle){
+  // Posição, tamanho, rotação e recorte de uma imagem colada mudam juntos e voltam com um único Desfazer.
+  internal bool Place(Mark mark,Point center,SizeF size,float angle){return Place(mark,center,size,angle,mark.Crop);}
+  internal bool Place(Mark mark,Point center,SizeF size,float angle,RectangleF crop){
    if(!Marks.Contains(mark)||mark.Tool!=Tool.Image||size.Width<1||size.Height<1)return false;
-   Point previousCenter=mark.A;SizeF previousSize=mark.PictureSize;float previousAngle=mark.Angle;
-   if(previousCenter==center&&previousSize==size&&previousAngle==angle)return false;
-   Action<Point,SizeF,float> apply=(c,z,a)=>{mark.Translate(new Point(c.X-mark.A.X,c.Y-mark.A.Y));mark.PictureSize=z;mark.Angle=a;};
-   apply(center,size,angle);
-   Record(new Edit{Undo=()=>apply(previousCenter,previousSize,previousAngle),Redo=()=>apply(center,size,angle)});
+   Point previousCenter=mark.A;SizeF previousSize=mark.PictureSize;float previousAngle=mark.Angle;RectangleF previousCrop=mark.Crop;
+   if(previousCenter==center&&previousSize==size&&previousAngle==angle&&previousCrop==crop)return false;
+   Action<Point,SizeF,float,RectangleF> apply=(c,z,a,r)=>{mark.Translate(new Point(c.X-mark.A.X,c.Y-mark.A.Y));mark.PictureSize=z;mark.Angle=a;mark.Crop=r;};
+   apply(center,size,angle,crop);
+   Record(new Edit{Undo=()=>apply(previousCenter,previousSize,previousAngle,previousCrop),Redo=()=>apply(center,size,angle,crop)});
    return true;
   }
   internal Mark HitTest(Point point,float tolerance){for(int i=Marks.Count-1;i>=0;i--)if(AnnotationGeometry.Hit(Marks[i],point,tolerance))return Marks[i];return null;}
@@ -158,16 +162,48 @@ namespace MyShot {
   internal void Redo(){if(CanRedo){var edit=redo.Pop();edit.Redo();undo.Push(edit);}}
   internal Bitmap Render(Mark pending,Mark replacing=null,Mark replacement=null) {
    var b=new Bitmap(Original.Width,Original.Height,PixelFormat.Format32bppArgb);
-   using(var g=Graphics.FromImage(b))g.DrawImageUnscaled(Original,0,0);
-   foreach(var m in Marks) Draw(b,m==replacing&&replacement!=null?replacement:m);
-   if(pending!=null)Draw(b,pending);
+   RenderInto(b,new Rectangle(Point.Empty,Original.Size),pending,replacing,replacement);
    return b;
   }
-  static void Draw(Bitmap b,Mark m) {
+  // Redesenha só uma região de um bitmap do tamanho da captura (o editor reaproveita o mesmo bitmap).
+  // Dentro da região o resultado é idêntico ao de Render; mosaicos que tocam a região entram inteiros nela, porque amostram o que está embaixo.
+  // layerCount limita as camadas às primeiras N (o editor esconde assim o objeto arrastado e o que está acima dele).
+  internal Rectangle RenderInto(Bitmap target,Rectangle region,Mark pending,Mark replacing=null,Mark replacement=null,int layerCount=-1) {
+   int count=layerCount<0?Marks.Count:Math.Min(layerCount,Marks.Count);
+   var layers=new List<Mark>(count+1);
+   for(int i=0;i<count;i++){var m=Marks[i];layers.Add(m==replacing&&replacement!=null?replacement:m);}
+   if(pending!=null)layers.Add(pending);
+   var all=new Rectangle(Point.Empty,Original.Size);
+   region=Rectangle.Intersect(all,region);
+   for(bool grew=region.Width>0&&region.Height>0;grew;){
+    grew=false;
+    foreach(var m in layers)if(m.Tool==Tool.Mosaic){var r=Rectangle.Intersect(all,MosaicArea(m));if(r.Width>0&&r.Height>0&&r.IntersectsWith(region)&&!region.Contains(r)){region=Rectangle.Union(region,r);grew=true;}}
+   }
+   if(region.Width<=0||region.Height<=0)return Rectangle.Empty;
+   CopyPixels(Original,target,region);
+   foreach(var m in layers)Draw(target,m,region);
+   return region;
+  }
+  // Copia um trecho da captura para o mesmo lugar do destino. No mesmo formato, cópia direta de memória (o DrawImage do GDI+
+  // levava sete vezes mais); em formatos diferentes, o GDI+ converte.
+  static unsafe void CopyPixels(Bitmap from,Bitmap to,Rectangle region){
+   if(from.PixelFormat!=to.PixelFormat||Image.GetPixelFormatSize(from.PixelFormat)!=32){
+    using(var g=Graphics.FromImage(to)){g.CompositingMode=CompositingMode.SourceCopy;g.DrawImage(from,region,region,GraphicsUnit.Pixel);}
+    return;
+   }
+   var read=from.LockBits(region,ImageLockMode.ReadOnly,from.PixelFormat);
+   try{
+    var write=to.LockBits(region,ImageLockMode.WriteOnly,to.PixelFormat);
+    try{long bytes=region.Width*4L;for(int y=0;y<region.Height;y++)Buffer.MemoryCopy((byte*)read.Scan0+(long)y*read.Stride,(byte*)write.Scan0+(long)y*write.Stride,bytes,bytes);}
+    finally{to.UnlockBits(write);}
+   }finally{from.UnlockBits(read);}
+  }
+  // Rect exclui a última linha e coluna (FromLTRB); o +1 garante que o mosaico cubra até a borda da imagem.
+  static Rectangle MosaicArea(Mark m){return Rectangle.FromLTRB(m.Rect.Left,m.Rect.Top,m.Rect.Right+1,m.Rect.Bottom+1);}
+  static void Draw(Bitmap b,Mark m,Rectangle clip) {
    if(m.Tool==Tool.Mosaic) {
-    // Rect exclui a última linha e coluna (FromLTRB); o +1 garante que o mosaico cubra até a borda da imagem.
-    Rectangle r=Rectangle.Intersect(new Rectangle(Point.Empty,b.Size),Rectangle.FromLTRB(m.Rect.Left,m.Rect.Top,m.Rect.Right+1,m.Rect.Bottom+1));
-    if(r.Width==0||r.Height==0)return;
+    Rectangle r=Rectangle.Intersect(new Rectangle(Point.Empty,b.Size),MosaicArea(m));
+    if(r.Width==0||r.Height==0||!r.IntersectsWith(clip))return;
     int block=Math.Max(4,(int)m.Width*3);
     // Every block samples existing pixels before painting. No source image is embedded in exports.
     using(var sample=b.Clone(r,PixelFormat.Format32bppArgb))using(var g=Graphics.FromImage(b))
@@ -177,8 +213,18 @@ namespace MyShot {
      }
     return;
    }
-   if(m.Tool==Tool.Image){using(var g=Graphics.FromImage(b))DrawPicture(g,m);return;}
-   using(var g=Graphics.FromImage(b))using(var pen=new Pen(m.Color,m.Width))using(var brush=new SolidBrush(m.Color)) {
+   // Imagem colada girada ou redimensionada: reamostragem própria, direto nos pixels (o GDI+ levava centenas de ms).
+   if(m.Tool==Tool.Image&&!Exact(m)){PictureRaster.Draw(b,clip,m);return;}
+   using(var g=Graphics.FromImage(b)){g.SetClip(clip);DrawMark(g,m);}
+  }
+  // No tamanho original e sem rotação, a imagem colada (ou o recorte dela) entra pixel a pixel, sem reamostragem.
+  static bool Exact(Mark m){var source=m.Source;var whole=Rectangle.Round(source);return m.Angle==0&&(RectangleF)whole==source&&m.PictureSize==(SizeF)whole.Size;}
+  // Desenha um objeto (menos o desfoque, que depende dos pixels de baixo) em qualquer Graphics: na imagem em tamanho real
+  // ou direto na tela, com a escala já aplicada. Com preview, a imagem colada usa uma cópia reduzida e reamostragem rápida.
+  internal static void DrawMark(Graphics g,Mark m,Bitmap preview=null,float previewScale=1) {
+   if(m.Tool==Tool.Mosaic)return;
+   if(m.Tool==Tool.Image){if(preview!=null)DrawPicturePreview(g,m,preview,previewScale);else DrawPicture(g,m);return;}
+   using(var pen=new Pen(m.Color,m.Width))using(var brush=new SolidBrush(m.Color)) {
     g.SmoothingMode=SmoothingMode.AntiAlias; g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
     pen.StartCap=LineCap.Round;pen.EndCap=LineCap.Round;pen.LineJoin=LineJoin.Round;
     Rectangle r=m.Rect;
@@ -205,19 +251,39 @@ namespace MyShot {
   }
   static void DrawPicture(Graphics g,Mark m){
    if(m.Picture==null||m.PictureSize.Width<1||m.PictureSize.Height<1)return;
-   var source=new Rectangle(Point.Empty,m.Picture.Size);
-   // No tamanho original e sem rotação, a imagem colada entra pixel a pixel, sem reamostragem.
-   if(m.Angle==0&&m.PictureSize==(SizeF)m.Picture.Size){
+   var source=m.Source;
+   var whole=Rectangle.Round(source);
+   if(Exact(m)){
     g.InterpolationMode=InterpolationMode.NearestNeighbor;g.PixelOffsetMode=PixelOffsetMode.Half;g.CompositingMode=CompositingMode.SourceOver;
-    g.DrawImage(m.Picture,new Rectangle(PictureGeometry.ExactOrigin(m),m.Picture.Size),source,GraphicsUnit.Pixel);return;
+    g.DrawImage(m.Picture,new Rectangle(PictureGeometry.ExactOrigin(m),whole.Size),whole,GraphicsUnit.Pixel);return;
    }
    var corners=PictureGeometry.Corners(m);
    g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;g.SmoothingMode=SmoothingMode.AntiAlias;
    // TileFlipXY evita a borda escurecida que a reamostragem puxa de fora da imagem.
    using(var attributes=new ImageAttributes()){attributes.SetWrapMode(WrapMode.TileFlipXY);g.DrawImage(m.Picture,new[]{corners[0],corners[1],corners[3]},source,GraphicsUnit.Pixel,attributes);}
   }
+  static void DrawPicturePreview(Graphics g,Mark m,Bitmap preview,float scale){
+   if(m.PictureSize.Width<1||m.PictureSize.Height<1)return;
+   var s=m.Source;var corners=PictureGeometry.Corners(m);
+   // Vizinho mais próximo: a cópia já está na escala da tela, e os filtros do GDI+ custam de 20 a 30 vezes mais por quadro.
+   // Ao soltar, a imagem volta a ser desenhada em alta qualidade.
+   g.InterpolationMode=InterpolationMode.NearestNeighbor;g.PixelOffsetMode=PixelOffsetMode.Half;
+   g.DrawImage(preview,new[]{corners[0],corners[1],corners[3]},new RectangleF(s.X*scale,s.Y*scale,s.Width*scale,s.Height*scale),GraphicsUnit.Pixel);
+  }
+  // Cópia reduzida da imagem colada, em alta qualidade, para desenhar rápido na tela durante um arraste.
+  internal static Bitmap ScalePicture(Bitmap picture,float scale,out float used){
+   int w=Math.Max(1,(int)Math.Ceiling(picture.Width*scale)),h=Math.Max(1,(int)Math.Ceiling(picture.Height*scale));
+   used=w/(float)picture.Width;
+   var small=new Bitmap(w,h,PixelFormat.Format32bppPArgb);
+   if(w<=picture.Width&&h<=picture.Height){Downscale.Box(picture,small,new Rectangle(0,0,w,h),w/(double)picture.Width,h/(double)picture.Height);return small;}
+   using(var g=Graphics.FromImage(small))using(var attributes=new ImageAttributes()){
+    attributes.SetWrapMode(WrapMode.TileFlipXY);g.CompositingMode=CompositingMode.SourceCopy;g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+    g.DrawImage(picture,new Rectangle(0,0,w,h),0,0,picture.Width,picture.Height,GraphicsUnit.Pixel,attributes);
+   }
+   return small;
+  }
   internal void Save(string path) {using(var b=Render(null)) ImageOutput.Save(b,path);}
-  public void Dispose(){Original.Dispose();foreach(var picture in pictures)picture.Dispose();pictures.Clear();}
+  public void Dispose(){Original.Dispose();foreach(var picture in pictures){PictureRaster.Forget(picture);picture.Dispose();}pictures.Clear();}
  }
  internal static class ImageOutput {
   internal static void Save(Bitmap bitmap,string path) {

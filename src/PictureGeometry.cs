@@ -14,7 +14,7 @@ namespace MyShot {
    return new[]{ToWorld(m.A,m.Angle,new PointF(-w,-h)),ToWorld(m.A,m.Angle,new PointF(w,-h)),ToWorld(m.A,m.Angle,new PointF(w,h)),ToWorld(m.A,m.Angle,new PointF(-w,h))};
   }
   // Canto superior esquerdo inteiro, usado quando a imagem está no tamanho original e sem rotação.
-  internal static Point ExactOrigin(Mark m){return new Point(m.A.X-m.Picture.Width/2,m.A.Y-m.Picture.Height/2);}
+  internal static Point ExactOrigin(Mark m){var size=Size.Round(m.Source.Size);return new Point(m.A.X-size.Width/2,m.A.Y-size.Height/2);}
   internal static RectangleF Bounds(Mark m){
    var c=Corners(m);float l=c[0].X,t=c[0].Y,r=l,b=t;
    foreach(var p in c){l=Math.Min(l,p.X);t=Math.Min(t,p.Y);r=Math.Max(r,p.X);b=Math.Max(b,p.Y);}
@@ -24,10 +24,18 @@ namespace MyShot {
    var local=ToLocal(m.A,m.Angle,p);
    return Math.Abs(local.X)<=m.PictureSize.Width/2+tolerance&&Math.Abs(local.Y)<=m.PictureSize.Height/2+tolerance;
   }
-  // Arrastar um canto redimensiona mantendo a proporção, com o canto oposto parado no lugar.
-  internal static void Scale(Mark start,int corner,PointF mouse,float minSide,out Point center,out SizeF size){
+  // Alças: 0 a 3 cantos (superior esquerdo, superior direito, inferior direito, inferior esquerdo),
+  // 4 a 7 meio das bordas (cima, direita, baixo, esquerda). Sinal +1/-1 diz para que lado a alça puxa; 0 = eixo parado.
+  internal static void Signs(int grip,out float sx,out float sy){
+   switch(grip){
+    case 0:sx=-1;sy=-1;return;case 1:sx=1;sy=-1;return;case 2:sx=1;sy=1;return;case 3:sx=-1;sy=1;return;
+    case 4:sx=0;sy=-1;return;case 5:sx=1;sy=0;return;case 6:sx=0;sy=1;return;default:sx=-1;sy=0;return;
+   }
+  }
+  // Arrastar uma alça redimensiona mantendo a proporção, com o canto (ou a borda) oposto parado no lugar.
+  internal static void Scale(Mark start,int grip,PointF mouse,float minSide,out Point center,out SizeF size){
    float w=start.PictureSize.Width,h=start.PictureSize.Height;
-   float sx=corner==1||corner==2?1:-1,sy=corner>=2?1:-1;
+   float sx,sy;Signs(grip,out sx,out sy);
    var anchor=new PointF(-sx*w/2,-sy*h/2);var diagonal=new PointF(sx*w,sy*h);
    var m=ToLocal(start.A,start.Angle,mouse);
    double s=((m.X-anchor.X)*diagonal.X+(m.Y-anchor.Y)*diagonal.Y)/(diagonal.X*diagonal.X+diagonal.Y*diagonal.Y);
@@ -35,6 +43,26 @@ namespace MyShot {
    size=new SizeF((float)(w*s),(float)(h*s));
    var c=ToWorld(start.A,start.Angle,new PointF((float)(anchor.X+diagonal.X*s/2),(float)(anchor.Y+diagonal.Y*s/2)));
    center=new Point((int)Math.Round(c.X),(int)Math.Round(c.Y));
+  }
+  // Alt + alça recorta: o lado oposto fica parado e os pixels mantêm o tamanho. Nos cantos os dois lados seguem o mouse
+  // de forma independente; no meio de uma borda só aquele lado muda. O corte pode voltar até a borda da imagem original.
+  internal static void CropTo(Mark start,int grip,PointF mouse,float minSide,out Point center,out SizeF size,out RectangleF crop){
+   var source=start.Source;float sx,sy;Signs(grip,out sx,out sy);
+   var m=ToLocal(start.A,start.Angle,mouse);
+   float w,x,cw,ox,h,y,ch,oy;
+   CropAxis(sx,start.PictureSize.Width,m.X,source.Left,source.Width,start.Picture.Width,minSide,out w,out x,out cw,out ox);
+   CropAxis(sy,start.PictureSize.Height,m.Y,source.Top,source.Height,start.Picture.Height,minSide,out h,out y,out ch,out oy);
+   crop=new RectangleF(x,y,cw,ch);size=new SizeF(w,h);
+   var c=ToWorld(start.A,start.Angle,new PointF(ox,oy));
+   center=new Point((int)Math.Round(c.X),(int)Math.Round(c.Y));
+  }
+  static void CropAxis(float sign,float extent,float mouse,float sourceStart,float sourceLength,float pictureLength,float minSide,out float newExtent,out float newStart,out float newLength,out float centerOffset){
+   if(sign==0){newExtent=extent;newStart=sourceStart;newLength=sourceLength;centerOffset=0;return;}
+   float k=extent/sourceLength,anchor=-sign*extent/2;
+   float max=(sign>0?pictureLength-sourceStart:sourceStart+sourceLength)*k;
+   newExtent=Math.Min(max,Math.Max(Math.Min(minSide,max),sign*(mouse-anchor)));
+   newLength=newExtent/k;newStart=sign>0?sourceStart:sourceStart+sourceLength-newLength;
+   centerOffset=anchor+sign*newExtent/2;
   }
   // A alça de girar fica acima da borda de cima: o ângulo é o que aponta essa alça para o mouse. Com snap, de 15 em 15 graus.
   internal static float Rotation(Point center,PointF mouse,bool snap){

@@ -12,14 +12,14 @@ $resources = @(Get-ChildItem (Join-Path $root 'assets/icons') -Filter *.svg | Fo
 $resources += "/resource:$root\assets\update-public-key.xml,MyShot.update-public-key.xml"
 $resources += "/resource:$root\assets\myshot.ico,MyShot.myshot.ico"
 $resources += "/resource:$root\assets\myshot-logo.png,MyShot.myshot-logo.png"
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/out:$OutputDirectory\MyShot.exe" "/win32manifest:$root\src\app.manifest" "/win32icon:$root\assets\myshot.ico" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Runtime.Serialization.dll /reference:System.Xml.dll $sources $resources
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ /unsafe /warnaserror+ "/out:$OutputDirectory\MyShot.exe" "/win32manifest:$root\src\app.manifest" "/win32icon:$root\assets\myshot.ico" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Runtime.Serialization.dll /reference:System.Xml.dll $sources $resources
 if ($LASTEXITCODE -ne 0) { throw 'Falha de compilação.' }
 Copy-Item -LiteralPath "$root\src\App.config" -Destination "$OutputDirectory\MyShot.exe.config" -Force
 # Checksum publicado junto da release; o recurso de atualização recusa o executável que não bater com ele.
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$OutputDirectory\MyShot.exe").Hash.ToLowerInvariant()
 Set-Content -LiteralPath "$OutputDirectory\MyShot.exe.sha256" -Value "$hash  MyShot.exe" -Encoding ascii
 if ($Test) {
-    & $compiler /nologo /target:exe /platform:x64 /warnaserror+ "/out:$OutputDirectory\MyShot.Tests.exe" /main:MyShot.Tests "/win32manifest:$root\src\app.manifest" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Runtime.Serialization.dll /reference:System.Xml.dll $sources $resources "$root\tests\Tests.cs"
+    & $compiler /nologo /target:exe /platform:x64 /unsafe /warnaserror+ "/out:$OutputDirectory\MyShot.Tests.exe" /main:MyShot.Tests "/win32manifest:$root\src\app.manifest" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Runtime.Serialization.dll /reference:System.Xml.dll $sources $resources "$root\tests\Tests.cs"
     if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar testes.' }
     Copy-Item -LiteralPath "$root\src\App.config" -Destination "$OutputDirectory\MyShot.Tests.exe.config" -Force
     & "$OutputDirectory\MyShot.Tests.exe" "$root\research\private\validation"
