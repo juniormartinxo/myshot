@@ -19,6 +19,8 @@ namespace MyShot {
   static readonly string[] ToolNames={"Linha","Retângulo","Elipse","Seta","Desenho","Texto","Desfoque","Etapa","Polígono","Face"};
   InlineTextEditor textEditor;Mark textTarget,textSnapshot;bool textIsNew;
   Mark polygon;
+  // Vértices desfeitos do polígono/face em andamento, na ordem para Refazer.
+  readonly System.Collections.Generic.Stack<Point> polygonRedo=new System.Collections.Generic.Stack<Point>();
   Tool selectedTool=Tool.Arrow;Mark pending,selectedMark,movePreview;Point moveStart;bool moving,moveMode,dirty=true;bool copied;
 
   // Captura de área livre tem transparência: o salvamento oferece só PNG, porque JPG e BMP não guardam transparência.
@@ -108,7 +110,7 @@ namespace MyShot {
    LayoutChrome();
   }
   static void PropertyVisible(Control control,bool visible){control.Visible=visible;var label=control.Tag as Control;if(label!=null)label.Visible=visible;}
-  void RefreshImage(){if(selectedMark!=null&&!doc.Marks.Contains(selectedMark)){selectedMark=null;UpdateInspector();}var old=canvas.Image;canvas.Image=doc.Render(pending,selectedMark,movePreview);if(old!=null)old.Dispose();canvas.SelectedBounds=moveMode&&selectedMark!=null?(RectangleF?)AnnotationGeometry.Bounds(movePreview??selectedMark):null;canvas.Invalidate();undo.Enabled=doc.CanUndo;redo.Enabled=doc.CanRedo;info.Text=doc.Original.Width+" × "+doc.Original.Height+" px  ·  "+doc.Marks.Count+" anotações  ·  "+(moveMode?"Mover: arraste um objeto  ·  Esc cancela":"V: selecionar e mover objetos");}
+  void RefreshImage(){if(selectedMark!=null&&!doc.Marks.Contains(selectedMark)){selectedMark=null;UpdateInspector();}var old=canvas.Image;canvas.Image=doc.Render(pending,selectedMark,movePreview);if(old!=null)old.Dispose();canvas.SelectedBounds=moveMode&&selectedMark!=null?(RectangleF?)AnnotationGeometry.Bounds(movePreview??selectedMark):null;canvas.Invalidate();undo.Enabled=polygon!=null||doc.CanUndo;redo.Enabled=polygon!=null?polygonRedo.Count>0:doc.CanRedo;info.Text=doc.Original.Width+" × "+doc.Original.Height+" px  ·  "+doc.Marks.Count+" anotações  ·  "+(moveMode?"Mover: arraste um objeto  ·  Esc cancela":"V: selecionar e mover objetos");}
   void Changed(){dirty=true;copied=false;RefreshImage();}
   void Down(object s,MouseEventArgs e){
    if(textEditor!=null){textEditor.Confirm();return;}
@@ -137,7 +139,7 @@ namespace MyShot {
    if(pending!=null&&(pending.A!=pending.B||pending.Tool==Tool.Pencil)){doc.Add(pending);changed=true;}
    moving=false;movePreview=null;pending=null;canvas.Capture=false;if(changed)Changed();else RefreshImage();
   }
-  void CancelInteraction(){polygon=null;moving=false;movePreview=null;pending=null;canvas.Capture=false;RefreshImage();}
+  void CancelInteraction(){polygon=null;polygonRedo.Clear();moving=false;movePreview=null;pending=null;canvas.Capture=false;RefreshImage();}
   void EditDoubleClick(object sender,MouseEventArgs e){
    if(polygon!=null){FinishPolygon();return;}
    if(!moveMode||e.Button!=MouseButtons.Left||!canvas.View.Contains(e.Location))return;
@@ -152,7 +154,7 @@ namespace MyShot {
   void DeleteSelected(){
    if(selectedMark==null)return;CancelInteraction();if(doc.Delete(selectedMark))Changed();canvas.Focus();canvas.Cursor=Cursors.Default;
   }
-  void History(bool forward){if(textEditor!=null)textEditor.Confirm();CancelInteraction();if(forward)doc.Redo();else doc.Undo();Changed();}
+  void History(bool forward){if(polygon!=null){StepPolygon(forward);return;}if(textEditor!=null)textEditor.Confirm();CancelInteraction();if(forward)doc.Redo();else doc.Undo();Changed();}
   void Save(){if(textEditor!=null)textEditor.Confirm();if(moving||pending!=null)CommitInteraction();using(var dialog=new SaveFileDialog{Filter=KeepsTransparency?"PNG (*.png)|*.png":"PNG (*.png)|*.png|JPEG (*.jpg)|*.jpg|Bitmap (*.bmp)|*.bmp",FilterIndex=KeepsTransparency?1:home.Prefs.Format=="jpg"?2:home.Prefs.Format=="bmp"?3:1,InitialDirectory=home.Prefs.Folder,FileName="MyShot-"+DateTime.Now.ToString("yyyyMMdd-HHmmss"),AddExtension=true,OverwritePrompt=true}){if(dialog.ShowDialog(this)!=DialogResult.OK)return;try{doc.Save(dialog.FileName);dirty=false;Close();}catch(Exception e){UI.Error(this,e);}}}
   void Copy(){if(textEditor!=null)textEditor.Confirm();if(moving||pending!=null)CommitInteraction();try{using(var bitmap=doc.Render(null)){var data=new DataObject();data.SetData(DataFormats.Bitmap,true,bitmap);Clipboard.SetDataObject(data,true,5,100);}copied=true;Close();}catch(Exception e){UI.Error(this,e);}}
   protected override bool ProcessCmdKey(ref Message msg,Keys key){
@@ -185,13 +187,20 @@ namespace MyShot {
    if(Math.Abs(p.X-last.X)<=3&&Math.Abs(p.Y-last.Y)<=3)return;
    var first=polygon.Points[0];
    if(polygon.Points.Count>=3&&Math.Abs(p.X-first.X)<=HitTolerance()&&Math.Abs(p.Y-first.Y)<=HitTolerance()){FinishPolygon();return;}
-   polygon.Points.Add(p);pending=OpenPreview(polygon);RefreshImage();
+   polygon.Points.Add(p);polygonRedo.Clear();pending=OpenPreview(polygon);RefreshImage();
   }
   void FinishPolygon(){
-   var done=polygon;polygon=null;pending=null;
+   var done=polygon;polygon=null;polygonRedo.Clear();pending=null;
    if(done!=null&&done.Points.Count>=3){doc.Add(done);Changed();}else RefreshImage();
   }
-  void CancelPolygon(){polygon=null;pending=null;RefreshImage();}
+  void CancelPolygon(){polygon=null;polygonRedo.Clear();pending=null;RefreshImage();}
+  // Desfazer/Refazer com polígono ou face em andamento age só no último vértice, sem tocar nas anotações já concluídas.
+  void StepPolygon(bool forward){
+   if(forward){if(polygonRedo.Count==0)return;polygon.Points.Add(polygonRedo.Pop());}
+   else if(polygon.Points.Count>1){int last=polygon.Points.Count-1;polygonRedo.Push(polygon.Points[last]);polygon.Points.RemoveAt(last);}
+   else{CancelPolygon();return;}
+   pending=OpenPreview(polygon);RefreshImage();
+  }
   // Face aberta enquanto é desenhada: aparece como linha, sem fechar o contorno.
   static Mark OpenPreview(Mark m){var copy=m.Translated(Point.Empty);if(copy.Tool==Tool.Face)copy.Tool=Tool.Pencil;return copy;}
   // Um vértice novo se encaixa num vértice de face já criada, para as faces formarem um sólido juntas.
