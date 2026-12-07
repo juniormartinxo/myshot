@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 namespace MyShot {
  internal static class AnnotationGeometry {
   internal static RectangleF Bounds(Mark mark){
+   if(mark.Tool==Tool.Image)return PictureGeometry.Bounds(mark);
    RectangleF bounds=mark.Rect;
    if(mark.Tool==Tool.Text){
     using(var bitmap=new Bitmap(1,1))using(var graphics=Graphics.FromImage(bitmap))using(var font=new Font(mark.FontFamily,mark.FontSize,mark.Bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel)){
@@ -21,6 +22,7 @@ namespace MyShot {
    float radius=Math.Max(.5f,mark.Width/2)+tolerance;
    switch(mark.Tool){
     case Tool.Line:return SegmentDistance(point,mark.A,mark.B)<=radius;
+    case Tool.Image:return PictureGeometry.Contains(mark,point,tolerance);
     case Tool.Arrow:
      if(SegmentDistance(point,mark.A,mark.B)<=radius)return true;
      if(mark.A==mark.B)return false;
