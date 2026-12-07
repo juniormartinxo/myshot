@@ -36,33 +36,118 @@ namespace MyShot {
   }
   internal static void Error(IWin32Window owner,Exception e) {MessageBox.Show(owner,e.Message,"MyShot",MessageBoxButtons.OK,MessageBoxIcon.Error);}
  }
+ // Seleção de região: ao soltar o mouse a região fica na tela para ajuste (mover, puxar bordas e cantos)
+ // e só é capturada com Enter, duplo clique dentro dela ou o botão Capturar.
  internal sealed class Selection : Form {
-  readonly Bitmap desktop;Point origin,current;bool dragging;
-  // Última região (em coordenadas do desktop): aparece destacada e Enter a confirma sem arrastar de novo.
-  readonly Rectangle? previous;
+  readonly Bitmap desktop;
+  Point origin,current;bool drawing;
+  // Região ajustável, em coordenadas do desktop. Começa com a última região usada, se houver.
+  Rectangle? region;
+  RegionEditing.Grip grip;Point gripStart;Rectangle gripFrom;
   internal Rectangle Selected;
   internal Selection(Bitmap image,Rectangle bounds,Rectangle? remembered) {
-   desktop=image;previous=remembered;AutoScaleMode=AutoScaleMode.None;FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.Manual;MaximumSize=bounds.Size;MinimumSize=bounds.Size;Bounds=bounds;TopMost=true;ShowInTaskbar=false;Cursor=Cursors.Cross;DoubleBuffered=true;KeyPreview=true;
+   desktop=image;AutoScaleMode=AutoScaleMode.None;FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.Manual;MaximumSize=bounds.Size;MinimumSize=bounds.Size;Bounds=bounds;TopMost=true;ShowInTaskbar=false;Cursor=Cursors.Cross;DoubleBuffered=true;KeyPreview=true;
+   if(remembered.HasValue){var r=Rectangle.Intersect(Limit,remembered.Value);if(r.Width>=2&&r.Height>=2)region=r;}
    Shown+=(s,e)=>{Bounds=bounds;Activate();Native.SetForegroundWindow(Handle);};
   }
-  protected override void OnPaint(PaintEventArgs e){
-   e.Graphics.DrawImageUnscaled(desktop,0,0);
-   Point mouse=PointToClient(Cursor.Position);
-   using(var shade=new SolidBrush(Color.FromArgb(128,Color.Black)))e.Graphics.FillRectangle(shade,ClientRectangle);
-   // Guias de cursor atravessam a tela inteira enquanto o usuário ainda não arrastou.
-   if(!dragging)using(var guide=new Pen(Color.FromArgb(120,Color.White),1)){e.Graphics.DrawLine(guide,0,mouse.Y,ClientSize.Width,mouse.Y);e.Graphics.DrawLine(guide,mouse.X,0,mouse.X,ClientSize.Height);}
-   var r=Geometry.Between(origin,current);
-   if(dragging&&r.Width>0&&r.Height>0){e.Graphics.DrawImage(desktop,r,r,GraphicsUnit.Pixel);using(var pen=new Pen(Color.White,1))e.Graphics.DrawRectangle(pen,r);}
-   else if(!dragging&&previous.HasValue){var p=previous.Value;e.Graphics.DrawImage(desktop,p,p,GraphicsUnit.Pixel);using(var pen=new Pen(Theme.Accent,2)){pen.DashStyle=DashStyle.Dash;e.Graphics.DrawRectangle(pen,p);}}
-   string label=dragging?r.Width+" × "+r.Height+" px   ·   Esc cancela":previous.HasValue?"Enter: última região   ·   Arraste: nova   ·   Esc cancela":"Arraste para selecionar uma região   ·   Esc cancela";
-   int x=Math.Max(8,Math.Min(ClientSize.Width-380,mouse.X+18)),y=Math.Max(8,Math.Min(ClientSize.Height-42,mouse.Y+22));
-   e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;using(var bg=new SolidBrush(Color.FromArgb(235,Theme.Canvas)))using(var shape=Theme.Round(new RectangleF(x,y,370,32),6))e.Graphics.FillPath(bg,shape);
-   TextRenderer.DrawText(e.Graphics,label,SystemFonts.MessageBoxFont,new Point(x+10,y+9),Theme.Ink);
+  Rectangle Limit{get{return new Rectangle(Point.Empty,desktop.Size);}}
+  bool Adjusting{get{return region.HasValue&&!drawing;}}
+  int Tolerance{get{return Math.Max(4,(int)Math.Round(6*Theme.Scale));}}
+  static Font LabelFont{get{return SystemFonts.MessageBoxFont;}}
+  string HintText(Rectangle? shown){
+   if(drawing&&shown.HasValue)return shown.Value.Width+" × "+shown.Value.Height+" px   ·   Esc cancela";
+   if(Adjusting)return region.Value.Width+" × "+region.Value.Height+" px   ·   Arraste bordas e cantos para ajustar   ·   Enter captura   ·   Esc cancela";
+   return "Arraste para selecionar uma região   ·   Esc cancela";
   }
-  protected override void OnMouseDown(MouseEventArgs e){if(e.Button==MouseButtons.Right){DialogResult=DialogResult.Cancel;Close();}if(e.Button!=MouseButtons.Left)return;origin=current=e.Location;dragging=true;Capture=true;Invalidate();}
-  protected override void OnMouseMove(MouseEventArgs e){if(dragging)current=new Point(Math.Max(0,Math.Min(ClientSize.Width,e.X)),Math.Max(0,Math.Min(ClientSize.Height,e.Y)));Invalidate();}
-  protected override void OnMouseUp(MouseEventArgs e){if(!dragging||e.Button!=MouseButtons.Left)return;Capture=false;Selected=Rectangle.Intersect(new Rectangle(Point.Empty,desktop.Size),Geometry.Between(origin,current));if(Selected.Width<2||Selected.Height<2){dragging=false;Invalidate();return;}DialogResult=DialogResult.OK;Close();}
-  protected override bool ProcessCmdKey(ref Message msg,Keys key){if(key==Keys.Escape){DialogResult=DialogResult.Cancel;Close();return true;}if(key==Keys.Enter&&previous.HasValue&&!dragging){Selected=previous.Value;DialogResult=DialogResult.OK;Close();return true;}return base.ProcessCmdKey(ref msg,key);}
+  // Barra junto da região: informação + botão Capturar. Fica abaixo; sem espaço, acima; sem espaço, por dentro.
+  void BarLayout(Rectangle r,out Rectangle info,out Rectangle button){
+   int pad=(int)Math.Round(10*Theme.Scale),h=(int)Math.Round(32*Theme.Scale),gap=(int)Math.Round(6*Theme.Scale),margin=8;
+   int infoW=TextRenderer.MeasureText(HintText(r),LabelFont).Width+2*pad,buttonW=TextRenderer.MeasureText("Capturar",LabelFont).Width+2*pad+gap;
+   int rowW=infoW+gap+buttonW;
+   int y=r.Bottom+margin;if(y+h>ClientSize.Height-margin)y=r.Top-margin-h;if(y<margin)y=Math.Max(margin,r.Bottom-margin-h);
+   int x=Math.Max(margin,Math.Min(ClientSize.Width-margin-rowW,r.Right-rowW));
+   info=new Rectangle(x,y,infoW,h);button=new Rectangle(x+infoW+gap,y,buttonW,h);
+  }
+  Rectangle CaptureButton{get{if(!Adjusting||grip!=RegionEditing.Grip.None)return Rectangle.Empty;Rectangle info,button;BarLayout(region.Value,out info,out button);return button;}}
+  protected override void OnPaint(PaintEventArgs e){
+   var g=e.Graphics;
+   g.DrawImageUnscaled(desktop,0,0);
+   Point mouse=PointToClient(Cursor.Position);
+   using(var shade=new SolidBrush(Color.FromArgb(128,Color.Black)))g.FillRectangle(shade,ClientRectangle);
+   Rectangle? shown=drawing?Geometry.Between(origin,current):region;
+   // Guias de cursor atravessam a tela inteira enquanto ainda não há região.
+   if(!shown.HasValue)using(var guide=new Pen(Color.FromArgb(120,Color.White),1)){g.DrawLine(guide,0,mouse.Y,ClientSize.Width,mouse.Y);g.DrawLine(guide,mouse.X,0,mouse.X,ClientSize.Height);}
+   if(shown.HasValue&&shown.Value.Width>0&&shown.Value.Height>0){
+    var r=shown.Value;g.DrawImage(desktop,r,r,GraphicsUnit.Pixel);using(var pen=new Pen(Color.White,1))g.DrawRectangle(pen,r);
+    if(!drawing){int s=Math.Max(6,(int)Math.Round(7*Theme.Scale));using(var fill=new SolidBrush(Theme.Accent))using(var edge=new Pen(Color.White,1))foreach(var h in RegionEditing.Handles(r)){var box=new Rectangle(h.X-s/2,h.Y-s/2,s,s);g.FillRectangle(fill,box);g.DrawRectangle(edge,box);}}
+   }
+   g.SmoothingMode=SmoothingMode.AntiAlias;
+   int pad=(int)Math.Round(10*Theme.Scale);
+   if(Adjusting){
+    Rectangle info,button;BarLayout(region.Value,out info,out button);
+    DrawPill(g,info,Color.FromArgb(235,Theme.Canvas));TextRenderer.DrawText(g,HintText(region),LabelFont,info,Theme.Ink,TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter);
+    if(grip==RegionEditing.Grip.None){bool hover=button.Contains(mouse);DrawPill(g,button,hover?Theme.AccentHover:Theme.Accent);TextRenderer.DrawText(g,"Capturar",LabelFont,button,Theme.OnAccent,TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter);}
+   }
+   else{
+    string label=HintText(shown);var size=TextRenderer.MeasureText(label,LabelFont);int w=size.Width+2*pad,h=(int)Math.Round(32*Theme.Scale);
+    int x=Math.Max(8,Math.Min(ClientSize.Width-w-8,mouse.X+18)),y=Math.Max(8,Math.Min(ClientSize.Height-h-8,mouse.Y+22));
+    var box=new Rectangle(x,y,w,h);DrawPill(g,box,Color.FromArgb(235,Theme.Canvas));TextRenderer.DrawText(g,label,LabelFont,box,Theme.Ink,TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter);
+   }
+  }
+  static void DrawPill(Graphics g,Rectangle r,Color color){using(var bg=new SolidBrush(color))using(var shape=Theme.Round(r,6))g.FillPath(bg,shape);}
+  protected override void OnMouseDown(MouseEventArgs e){
+   if(e.Button==MouseButtons.Right){DialogResult=DialogResult.Cancel;Close();return;}
+   if(e.Button!=MouseButtons.Left)return;
+   if(CaptureButton.Contains(e.Location)){Confirm();return;}
+   var hit=Adjusting?RegionEditing.HitTest(region.Value,e.Location,Tolerance):RegionEditing.Grip.None;
+   if(hit!=RegionEditing.Grip.None){grip=hit;gripStart=e.Location;gripFrom=region.Value;}
+   else{origin=current=Clamp(e.Location);drawing=true;}
+   Capture=true;Invalidate();
+  }
+  protected override void OnMouseMove(MouseEventArgs e){
+   if(drawing)current=Clamp(e.Location);
+   else if(grip!=RegionEditing.Grip.None){
+    var delta=new Point(e.X-gripStart.X,e.Y-gripStart.Y);
+    region=grip==RegionEditing.Grip.Move?RegionEditing.Move(gripFrom,delta,Limit):RegionEditing.Resize(gripFrom,grip,delta,Limit);
+   }
+   else Cursor=CaptureButton.Contains(e.Location)?Cursors.Hand:Adjusting?RegionEditing.CursorFor(RegionEditing.HitTest(region.Value,e.Location,Tolerance)):Cursors.Cross;
+   Invalidate();
+  }
+  protected override void OnMouseUp(MouseEventArgs e){
+   if(e.Button!=MouseButtons.Left)return;
+   Capture=false;
+   if(drawing){
+    drawing=false;var r=Rectangle.Intersect(Limit,Geometry.Between(origin,current));
+    // Um clique sem arrastar não apaga a região que já estava na tela.
+    if(r.Width>=2&&r.Height>=2)region=r;
+   }
+   else if(grip!=RegionEditing.Grip.None){
+    grip=RegionEditing.Grip.None;
+    if(region.Value.Width<2||region.Value.Height<2)region=gripFrom;
+   }
+   Invalidate();
+  }
+  protected override void OnMouseDoubleClick(MouseEventArgs e){if(e.Button==MouseButtons.Left&&region.HasValue&&!drawing&&region.Value.Contains(e.Location))Confirm();}
+  Point Clamp(Point p){return new Point(Math.Max(0,Math.Min(ClientSize.Width,p.X)),Math.Max(0,Math.Min(ClientSize.Height,p.Y)));}
+  void Confirm(){
+   if(!region.HasValue)return;var r=Rectangle.Intersect(Limit,region.Value);if(r.Width<2||r.Height<2)return;
+   Selected=r;DialogResult=DialogResult.OK;Close();
+  }
+  protected override bool ProcessCmdKey(ref Message msg,Keys key){
+   if(key==Keys.Escape){DialogResult=DialogResult.Cancel;Close();return true;}
+   if(key==Keys.Enter){if(Adjusting&&grip==RegionEditing.Grip.None)Confirm();return true;}
+   // Setas movem a região 1 px (Shift: 10 px); com Ctrl, mudam a largura e a altura pelas bordas direita e inferior.
+   Keys code=key&Keys.KeyCode,mods=key&Keys.Modifiers;
+   if(Adjusting&&grip==RegionEditing.Grip.None&&(code==Keys.Left||code==Keys.Right||code==Keys.Up||code==Keys.Down)&&(mods&~(Keys.Shift|Keys.Control))==Keys.None){
+    int step=(mods&Keys.Shift)!=0?10:1;var delta=new Point(code==Keys.Left?-step:code==Keys.Right?step:0,code==Keys.Up?-step:code==Keys.Down?step:0);
+    var now=region.Value;bool resize=(mods&Keys.Control)!=0;
+    Rectangle next=resize?RegionEditing.Resize(now,RegionEditing.Grip.Right|RegionEditing.Grip.Bottom,delta,Limit):RegionEditing.Move(now,delta,Limit);
+    // Pelo teclado a região só encolhe até 2 px, sem inverter por cima da borda oposta.
+    if(!resize||(next.Location==now.Location&&next.Width>=2&&next.Height>=2))region=next;
+    Invalidate();return true;
+   }
+   return base.ProcessCmdKey(ref msg,key);
+  }
   protected override void WndProc(ref Message m){if(m.Msg==0x02E0)return;base.WndProc(ref m);}
  }
  internal sealed class Canvas : Control {

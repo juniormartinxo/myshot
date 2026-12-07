@@ -6,7 +6,7 @@ Os testes automáticos (`scripts\build.ps1 -Test`) cobrem a lógica e a renderiz
 
 1. Abra o app. A barra de captura deve aparecer no topo da tela, centralizada.
 2. Com outro aplicativo em foco, aperte o atalho de captura de região (padrão Ctrl+Alt+S). A seleção deve abrir sobre a tela inteira, com as guias de cursor.
-3. Arraste uma região, solte e confira se o editor abre com a imagem certa, em resolução original.
+3. Arraste uma região e solte: ela deve continuar na tela, com alças, sem capturar. Mova-a arrastando por dentro, puxe uma borda e um canto, use as setas e Ctrl + setas. Capture com Enter (e, em outra rodada, com duplo clique e com o botão Capturar) e confira se o editor abre com a imagem ajustada, em resolução original.
 4. Repita com **Esc** e com clique direito: nenhuma imagem deve ser criada.
 5. Teste o atalho de salvar desktop direto (padrão Ctrl+Alt+F). O arquivo deve aparecer na pasta de saída.
 6. Com a barra fechada, confira se o app continua na bandeja e se a barra volta pelo ícone da bandeja.

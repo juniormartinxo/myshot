@@ -19,7 +19,7 @@ Alternativa sem instalador: baixe `MyShot.exe` e `MyShot.exe.config` e mantenha 
 
 Atalhos padrão (configuráveis em Preferências):
 
-- **Ctrl+Alt+S**: capturar uma região. Arraste para selecionar; **Esc** ou clique direito cancela.
+- **Ctrl+Alt+S**: capturar uma região. Arraste para selecionar. Ao soltar, a região continua na tela para ajuste: arraste por dentro para mover, puxe bordas e cantos para aumentar ou diminuir, use as setas para mover 1 px (Shift + setas, 10 px) e Ctrl + setas para mudar largura e altura. Capture com **Enter**, duplo clique na região ou o botão **Capturar**. Arrastar fora dela começa uma nova seleção. A última região usada já abre pronta para ajuste. **Esc** ou clique direito cancela.
 - **Ctrl+Alt+F**: salvar o desktop inteiro direto na pasta escolhida.
 
 A barra de captura aparece no topo da tela ao abrir o app. Ela pode ser arrastada pela alça de pontos embaixo, fica sempre na frente das outras janelas e pode ser fechada com **Esc** ou com o X. Fechada, o app continua na bandeja do sistema. Use **Sair** no menu da bandeja para encerrar.
