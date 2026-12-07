@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -151,10 +152,52 @@ namespace MyShot {
   protected override void WndProc(ref Message m){if(m.Msg==0x02E0)return;base.WndProc(ref m);}
  }
  internal sealed class Canvas : Control {
-  internal Bitmap Image;
-  internal RectangleF? SelectedBounds {get;set;}
+  Bitmap image;
+  // Imagem em tamanho real. O que aparece na tela é uma cópia já reduzida para a área visível (display), feita uma vez
+  // e atualizada só no trecho que muda: reduzir a captura inteira a cada movimento do mouse deixava o editor pesado.
+  internal Bitmap Image {get{return image;}set{image=value;DropDisplay();Invalidate();}}
+  Bitmap display;bool displayStale=true;
+  // Prepare roda no começo de cada pintura (o editor junta ali o trabalho de vários movimentos do mouse num só quadro).
+  // Overlay desenha por cima da imagem, em coordenadas da captura, o que está sendo arrastado ao vivo.
+  internal Action Prepare;internal Action<Graphics> Overlay;bool preparing;
+  // Pedir nova pintura durante o Prepare seria redundante (a pintura já está em curso) e geraria outra em seguida.
+  internal void Redraw(){if(!preparing)Invalidate();}
+  internal void Redraw(Rectangle screen){if(!preparing&&screen.Width>0&&screen.Height>0)Invalidate(screen);}
+  internal float ImageScale{get{return image==null?1:View.Width/(float)image.Width;}}
+  // Área da captura convertida para a tela, arredondada para fora.
+  internal Rectangle ToScreen(RectangleF area){
+   var v=View;if(image==null)return Rectangle.Empty;float sx=(float)v.Width/image.Width,sy=(float)v.Height/image.Height;
+   return Rectangle.FromLTRB((int)Math.Floor(v.X+area.Left*sx),(int)Math.Floor(v.Y+area.Top*sy),(int)Math.Ceiling(v.X+area.Right*sx),(int)Math.Ceiling(v.Y+area.Bottom*sy));
+  }
+  // Moldura do objeto selecionado (coordenadas da captura). Ao mudar, só o trecho da tela da moldura antiga e da nova é pintado de novo.
+  internal RectangleF? SelectedBounds {get{return selectedBounds;}set{if(selectedBounds==value)return;Redraw(Decoration());selectedBounds=value;Redraw(Decoration());}}
+  RectangleF? selectedBounds;
   // Cantos da imagem colada selecionada (coordenadas da captura): desenha moldura girada, alças de canto e alça de girar.
-  internal PointF[] Frame;
+  internal PointF[] Frame {get{return frame;}set{if(SamePoints(frame,value))return;Redraw(Decoration());frame=value;Redraw(Decoration());}}
+  PointF[] frame;
+  static bool SamePoints(PointF[] a,PointF[] b){if(a==null||b==null)return a==b;if(a.Length!=b.Length)return false;for(int i=0;i<a.Length;i++)if(a[i]!=b[i])return false;return true;}
+  // Trecho da tela ocupado pela moldura, alças e alça de girar.
+  Rectangle Decoration(){
+   if(image==null)return Rectangle.Empty;
+   var area=Rectangle.Empty;
+   if(selectedBounds.HasValue){area=ToScreen(selectedBounds.Value);area.Inflate(6,6);}
+   PointF knob;var f=ScreenFrame(out knob);
+   if(f!=null){
+    float left=knob.X,top=knob.Y,right=knob.X,bottom=knob.Y;
+    foreach(var p in f){left=Math.Min(left,p.X);top=Math.Min(top,p.Y);right=Math.Max(right,p.X);bottom=Math.Max(bottom,p.Y);}
+    int pad=(int)Math.Ceiling(8f*DeviceDpi/96)+4;
+    var box=Rectangle.FromLTRB((int)Math.Floor(left)-pad,(int)Math.Floor(top)-pad,(int)Math.Ceiling(right)+pad,(int)Math.Ceiling(bottom)+pad);
+    area=area.Width>0&&area.Height>0?Rectangle.Union(area,box):box;
+   }
+   return area;
+  }
+  // Alças na tela: 0 a 3 cantos, 4 a 7 meio das bordas (cima, direita, baixo, esquerda).
+  internal PointF[] ScreenHandles(out PointF knob){
+   var f=ScreenFrame(out knob);if(f==null)return null;
+   var h=new PointF[8];
+   for(int i=0;i<4;i++){h[i]=f[i];var next=f[(i+1)%4];h[4+i]=new PointF((f[i].X+next.X)/2,(f[i].Y+next.Y)/2);}
+   return h;
+  }
   internal PointF[] ScreenFrame(out PointF knob){
    knob=PointF.Empty;if(Frame==null||Image==null)return null;
    var v=View;float sx=(float)v.Width/Image.Width,sy=(float)v.Height/Image.Height;
@@ -168,17 +211,60 @@ namespace MyShot {
   internal int TopInset=16;
   internal Rectangle View {get{return Image==null?Rectangle.Empty:Geometry.Fit(Image.Size,Rectangle.FromLTRB(16,TopInset,ClientRectangle.Width-16,ClientRectangle.Height-16));}}
   internal Canvas(){DoubleBuffered=true;BackColor=Theme.Canvas;Dock=DockStyle.Fill;Cursor=Cursors.Cross;ResizeRedraw=true;TabStop=true;AccessibleName="Imagem capturada, área de anotação";AccessibleRole=AccessibleRole.Graphic;}
+  void DropDisplay(){if(display!=null){display.Dispose();display=null;}displayStale=true;}
+  // A imagem real mudou: sem área, refaz a cópia reduzida inteira; com área (coordenadas da imagem), só aquele trecho.
+  internal void ImageChanged(Rectangle? area){
+   if(area.HasValue&&display!=null&&!displayStale&&display.Size==View.Size){
+    Rescale(area.Value);
+    var screen=ToScreen(area.Value);screen.Inflate(3,3);Redraw(screen);
+   }else{displayStale=true;Redraw();}
+  }
+  void Rescale(Rectangle area){
+   var v=View;float sx=(float)v.Width/image.Width,sy=(float)v.Height/image.Height;
+   var target=Rectangle.Intersect(new Rectangle(Point.Empty,display.Size),Rectangle.FromLTRB((int)Math.Floor(area.Left*sx)-2,(int)Math.Floor(area.Top*sy)-2,(int)Math.Ceiling(area.Right*sx)+2,(int)Math.Ceiling(area.Bottom*sy)+2));
+   if(target.Width<=0||target.Height<=0)return;
+   // Reduzindo (o caso comum): média de área, rápida e sem emendas entre trechos.
+   if(sx<=1&&sy<=1){Downscale.Box(image,display,target,(double)v.Width/image.Width,(double)v.Height/image.Height);return;}
+   // Ampliando (captura menor que a área visível): bicúbica do GDI+. A origem pega uma margem além do trecho e o recorte
+   // limita a escrita, para as emendas ficarem iguais à ampliação da imagem inteira.
+   var source=RectangleF.Intersect(new RectangleF(0,0,image.Width,image.Height),RectangleF.FromLTRB((target.Left-4)/sx,(target.Top-4)/sy,(target.Right+4)/sx,(target.Bottom+4)/sy));
+   using(var g=Graphics.FromImage(display))using(var attributes=new ImageAttributes()){
+    attributes.SetWrapMode(WrapMode.TileFlipXY);
+    g.SetClip(target);g.CompositingMode=CompositingMode.SourceCopy;g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+    var points=new[]{new PointF(source.Left*sx,source.Top*sy),new PointF(source.Right*sx,source.Top*sy),new PointF(source.Left*sx,source.Bottom*sy)};
+    g.DrawImage(image,points,source,GraphicsUnit.Pixel,attributes);
+   }
+  }
+  void EnsureDisplay(){
+   var size=View.Size;if(size.Width<1||size.Height<1)return;
+   if(display==null||display.Size!=size){DropDisplay();display=new Bitmap(size.Width,size.Height,PixelFormat.Format32bppPArgb);}
+   if(displayStale){Rescale(new Rectangle(Point.Empty,image.Size));displayStale=false;}
+  }
+  protected override void OnResize(EventArgs e){displayStale=true;base.OnResize(e);}
+  protected override void Dispose(bool disposing){if(disposing)DropDisplay();base.Dispose(disposing);}
   protected override void OnPaint(PaintEventArgs e){
-   base.OnPaint(e);if(Image==null||ClientSize.Width<35||ClientSize.Height<35)return;var shadow=View;shadow.Offset(2,3);using(var b=new SolidBrush(Color.FromArgb(110,Color.Black)))e.Graphics.FillRectangle(b,shadow);e.Graphics.InterpolationMode=InterpolationMode.HighQualityBicubic;e.Graphics.PixelOffsetMode=PixelOffsetMode.HighQuality;e.Graphics.DrawImage(Image,View);using(var p=new Pen(Theme.Border))e.Graphics.DrawRectangle(p,View);
+   if(Prepare!=null){preparing=true;try{Prepare();}finally{preparing=false;}}
+   base.OnPaint(e);if(Image==null||ClientSize.Width<35||ClientSize.Height<35)return;var viewArea=View;
+   // Sombra só nas faixas que ficam de fora da imagem (a imagem cobre o resto; pintar a sombra inteira com transparência custava caro).
+   using(var b=new SolidBrush(Color.FromArgb(110,Color.Black))){e.Graphics.FillRectangle(b,viewArea.Right,viewArea.Top+3,2,viewArea.Height);e.Graphics.FillRectangle(b,viewArea.Left+2,viewArea.Bottom,viewArea.Width-2,3);}
+   EnsureDisplay();
+   if(display!=null){e.Graphics.InterpolationMode=InterpolationMode.NearestNeighbor;e.Graphics.PixelOffsetMode=PixelOffsetMode.Half;e.Graphics.DrawImage(display,View,new Rectangle(Point.Empty,display.Size),GraphicsUnit.Pixel);e.Graphics.PixelOffsetMode=PixelOffsetMode.Default;}
+   using(var p=new Pen(Theme.Border))e.Graphics.DrawRectangle(p,View);
+   if(Overlay!=null){
+    var v=View;var state=e.Graphics.Save();
+    e.Graphics.SetClip(v,CombineMode.Intersect);e.Graphics.TranslateTransform(v.X,v.Y);e.Graphics.ScaleTransform((float)v.Width/image.Width,(float)v.Height/image.Height);
+    Overlay(e.Graphics);
+    e.Graphics.Restore(state);
+   }
    if(SelectedBounds.HasValue){var bounds=SelectedBounds.Value;var view=View;float sx=(float)view.Width/Image.Width,sy=(float)view.Height/Image.Height;var r=new RectangleF(view.X+bounds.X*sx,view.Y+bounds.Y*sy,Math.Max(1,bounds.Width*sx),Math.Max(1,bounds.Height*sy));r.Inflate(3,3);var state=e.Graphics.Save();e.Graphics.SetClip(Rectangle.Inflate(view,5,5));using(var backdrop=new Pen(Theme.Canvas,3))e.Graphics.DrawRectangle(backdrop,r.X,r.Y,r.Width,r.Height);using(var pen=new Pen(Theme.Accent,1.5f)){pen.DashStyle=DashStyle.Dash;e.Graphics.DrawRectangle(pen,r.X,r.Y,r.Width,r.Height);}e.Graphics.Restore(state);}
-   PointF knob;var frame=ScreenFrame(out knob);
+   PointF knob;var frame=ScreenFrame(out knob);var handles=ScreenHandles(out knob);
    if(frame!=null){
     var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;float s=8f*DeviceDpi/96;
     var top=new PointF((frame[0].X+frame[1].X)/2,(frame[0].Y+frame[1].Y)/2);
     using(var backdrop=new Pen(Theme.Canvas,3)){g.DrawPolygon(backdrop,frame);g.DrawLine(backdrop,top,knob);}
     using(var pen=new Pen(Theme.Accent,1.5f)){g.DrawLine(pen,top,knob);pen.DashStyle=DashStyle.Dash;g.DrawPolygon(pen,frame);}
     using(var fill=new SolidBrush(Color.White))using(var edge=new Pen(Theme.Accent,1.5f)){
-     foreach(var c in frame){g.FillRectangle(fill,c.X-s/2,c.Y-s/2,s,s);g.DrawRectangle(edge,c.X-s/2,c.Y-s/2,s,s);}
+     foreach(var c in handles){g.FillRectangle(fill,c.X-s/2,c.Y-s/2,s,s);g.DrawRectangle(edge,c.X-s/2,c.Y-s/2,s,s);}
      g.FillEllipse(fill,knob.X-s*.7f,knob.Y-s*.7f,s*1.4f,s*1.4f);g.DrawEllipse(edge,knob.X-s*.7f,knob.Y-s*.7f,s*1.4f,s*1.4f);
     }
    }

@@ -23,7 +23,9 @@ namespace MyShot {
   readonly System.Collections.Generic.Stack<Point> polygonRedo=new System.Collections.Generic.Stack<Point>();
   Tool selectedTool=Tool.Arrow;Mark pending,selectedMark,movePreview;Point moveStart;bool moving,moveMode,dirty=true;bool copied;
   // Alça da imagem colada sendo arrastada: 0 a 3 são os cantos (redimensionar), 4 é a alça de girar, -1 nenhuma.
-  int imageGrip=-1;
+  int imageGrip=-1;bool altCropped;
+  // Teclas modificadoras lidas durante o arraste; os testes trocam por um valor fixo.
+  internal static Func<Keys> Modifiers=()=>Control.ModifierKeys;
 
   // Captura de área livre tem transparência: o salvamento oferece só PNG, porque JPG e BMP não guardam transparência.
   internal bool KeepsTransparency;
@@ -62,6 +64,7 @@ namespace MyShot {
    canvas.MouseDown+=Down;canvas.MouseMove+=MovePointer;canvas.MouseUp+=Up;canvas.MouseDoubleClick+=EditDoubleClick;canvas.MouseCaptureChanged+=(s,e)=>{if(polygon==null&&!canvas.Capture&&(pending!=null||moving||imageGrip>=0))CancelInteraction();};
    FormClosing+=(s,e)=>{if(dirty&&!copied&&MessageBox.Show(this,"Descartar esta captura sem salvar ou copiar?","MyShot",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)e.Cancel=true;};
    Resize+=(s,e)=>LayoutChrome();DpiChanged+=(s,e)=>LayoutChrome();
+   canvas.Prepare=PaintDue;
    LayoutChrome();SelectTool(selectedTool);RefreshImage();
   }
 
@@ -70,7 +73,7 @@ namespace MyShot {
   void LayoutChrome(){
    toolbar.Size=toolbar.GetPreferredSize(Size.Empty);
    toolbar.Location=new Point(Math.Max(8,(ClientSize.Width-toolbar.Width)/2),Dip(12));
-   // Altura fixa: trocar a seleção não pode deslocar a imagem.
+   // Altura fixa, e o espaço continua reservado mesmo com a linha escondida: trocar a seleção não pode deslocar a imagem.
    optionsRow.Size=new Size(optionsRow.GetPreferredSize(Size.Empty).Width,Dip(56));
    optionsRow.Location=new Point(Math.Max(8,(ClientSize.Width-optionsRow.Width)/2),toolbar.Bottom+Dip(6));
    canvas.TopInset=optionsRow.Bottom+Dip(12);
@@ -98,8 +101,8 @@ namespace MyShot {
    button.AutoSize=false;button.MinimumSize=new Size(40,34);button.Size=new Size(40,34);button.Margin=new Padding(0,4,14,0);button.Tag=label;
    label.Margin=new Padding(0,10,6,0);
   }
-  void SelectTool(Tool tool){CancelInteraction();moveMode=false;selectedMark=null;selectedTool=tool;UpdateInspector();canvas.Cursor=Cursors.Cross;RefreshImage();}
-  void SelectMove(){CancelInteraction();moveMode=true;UpdateInspector();canvas.Cursor=Cursors.Default;canvas.Focus();RefreshImage();}
+  void SelectTool(Tool tool){CancelInteraction();moveMode=false;selectedMark=null;selectedTool=tool;UpdateInspector();canvas.Cursor=Cursors.Cross;RefreshPreview();}
+  void SelectMove(){CancelInteraction();moveMode=true;UpdateInspector();canvas.Cursor=Cursors.Default;canvas.Focus();RefreshPreview();}
   // Mostra na linha de opções só o que a ferramenta ativa (ou o objeto selecionado, no modo Mover) usa.
   void UpdateInspector(){
    foreach(ToolStripItem item in toolbar.Items){var button=item as ToolStripButton;if(button!=null)button.Checked=button==moveButton?moveMode:!moveMode&&button.Tag is Tool&&(Tool)button.Tag==selectedTool;}
@@ -110,57 +113,181 @@ namespace MyShot {
    PropertyVisible(stepTextButton,!moveMode&&selectedTool==Tool.Step);colorLabel.Text=selectedTool==Tool.Step?"Fundo:":selectedTool==Tool.Text?"Fonte:":"Cor:";
    ((Label)widthInput.Tag).Text=selectedTool==Tool.Mosaic?"Tamanho do desfoque":"Espessura (px)";
    editTextButton.Visible=moveMode&&selectedMark!=null&&selectedMark.Tool==Tool.Text;deleteButton.Visible=moveMode&&selectedMark!=null;
+   // No modo Mover sem objeto selecionado não há opção nenhuma: a linha some em vez de ficar um retângulo vazio.
+   optionsRow.Visible=!moveMode||selectedMark!=null;
    LayoutChrome();
   }
   static void PropertyVisible(Control control,bool visible){control.Visible=visible;var label=control.Tag as Control;if(label!=null)label.Visible=visible;}
-  void RefreshImage(){if(selectedMark!=null&&!doc.Marks.Contains(selectedMark)){selectedMark=null;UpdateInspector();}var old=canvas.Image;canvas.Image=doc.Render(pending,selectedMark,movePreview);if(old!=null)old.Dispose();bool image=ImageSelected;canvas.SelectedBounds=moveMode&&selectedMark!=null&&!image?(RectangleF?)AnnotationGeometry.Bounds(movePreview??selectedMark):null;canvas.Frame=image?PictureGeometry.Corners(movePreview??selectedMark):null;canvas.Invalidate();undo.Enabled=polygon!=null||doc.CanUndo;redo.Enabled=polygon!=null?polygonRedo.Count>0:doc.CanRedo;info.Text=doc.Original.Width+" × "+doc.Original.Height+" px  ·  "+doc.Marks.Count+" anotações  ·  "+(image?"Imagem: arraste para mover  ·  cantos redimensionam  ·  alça de cima gira (Shift: 15°)  ·  Del exclui":moveMode?"Mover: arraste um objeto  ·  Esc cancela":"V: selecionar e mover objetos  ·  Ctrl+V: colar imagem");}
+  // A imagem da tela fica num bitmap em tamanho real reaproveitado (frame); o Canvas guarda uma cópia já reduzida para a tela.
+  // "shown" é a área em que o frame mostra uma prévia ainda não confirmada (texto em edição, desfoque sendo desenhado).
+  Bitmap frame;Rectangle shown;bool previewDue;
+  // Modo ao vivo: o objeto sendo desenhado, arrastado, redimensionado ou girado (e o que está acima dele) sai do frame e é
+  // pintado direto na tela, já na escala da tela, a cada quadro. O frame em tamanho real só é refeito ao começar e ao soltar.
+  // Refazer a captura em tamanho real e reduzi-la a cada movimento do mouse deixava o editor pesado com objetos grandes.
+  bool live;System.Collections.Generic.List<Mark> liveAbove;Rectangle liveHidden,liveScreen;
+  sealed class LivePicture{internal Bitmap Small;internal float Scale;}
+  readonly System.Collections.Generic.Dictionary<Bitmap,LivePicture> livePictures=new System.Collections.Generic.Dictionary<Bitmap,LivePicture>();
+  Mark LiveObject{get{return movePreview??pending;}}
+  void RefreshImage(){Repaint(null);}
+  void RefreshPreview(Rectangle extra=default(Rectangle)){
+   if(live){
+    if(LiveObject!=null&&Empty(extra)&&textEditor==null){InvalidateLive();Decorate();return;}
+    EndLive(extra);Decorate();return;
+   }
+   Repaint(Join(Join(shown,PreviewArea()),extra));
+  }
   void Changed(){dirty=true;copied=false;RefreshImage();}
+  // Mudança confirmada que só afeta uma área conhecida.
+  void ChangedIn(Rectangle area){dirty=true;copied=false;RefreshPreview(area);}
+  // Movimento do mouse durante uma interação: ao vivo quando dá; senão (desfoque) a prévia é refeita uma vez por quadro.
+  void Live(){if(StartLive()){InvalidateLive();Decorate();}else{previewDue=true;canvas.Redraw();}}
+  void PaintDue(){if(previewDue)Repaint(Join(shown,PreviewArea()));}
+  Rectangle PreviewArea(){
+   var area=Area(pending);
+   if(movePreview!=null)area=Join(area,Join(Area(movePreview),Area(selectedMark)));
+   if(textEditor!=null)area=Join(area,Area(textTarget));
+   return area;
+  }
+  // Área que um objeto pinta, com folga para traço, antisserrilhado e texto.
+  static Rectangle Area(Mark m){
+   if(m==null)return Rectangle.Empty;
+   var b=AnnotationGeometry.Bounds(m);float pad=4+(m.Tool==Tool.Text||m.Tool==Tool.Step?m.FontSize/2:m.Width);
+   return Rectangle.FromLTRB((int)Math.Floor(b.Left-pad),(int)Math.Floor(b.Top-pad),(int)Math.Ceiling(b.Right+pad),(int)Math.Ceiling(b.Bottom+pad));
+  }
+  static bool Empty(Rectangle r){return r.Width<=0||r.Height<=0;}
+  static Rectangle Join(Rectangle a,Rectangle b){if(Empty(a))return b;if(Empty(b))return a;return Rectangle.Union(a,b);}
+  void Repaint(Rectangle? area){
+   previewDue=false;
+   if(live)EndLive(Rectangle.Empty);
+   if(frame==null||!area.HasValue){
+    if(frame==null){frame=new Bitmap(doc.Original.Width,doc.Original.Height,System.Drawing.Imaging.PixelFormat.Format32bppArgb);canvas.Image=frame;}
+    doc.RenderInto(frame,new Rectangle(Point.Empty,frame.Size),pending,selectedMark,movePreview);canvas.ImageChanged(null);
+   }else if(!Empty(area.Value))canvas.ImageChanged(doc.RenderInto(frame,area.Value,pending,selectedMark,movePreview));
+   // ImageChanged pede a pintura só do trecho refeito, e a moldura de seleção pede a do lugar antigo e do novo.
+   shown=PreviewArea();
+   Decorate();
+  }
+  // Seleção, botões de histórico e rodapé; não redesenha a imagem.
+  void Decorate(){
+   if(selectedMark!=null&&!doc.Marks.Contains(selectedMark)){selectedMark=null;UpdateInspector();}
+   bool image=ImageSelected;
+   canvas.SelectedBounds=moveMode&&selectedMark!=null&&!image?(RectangleF?)AnnotationGeometry.Bounds(movePreview??selectedMark):null;
+   canvas.Frame=image?PictureGeometry.Corners(movePreview??selectedMark):null;
+   undo.Enabled=polygon!=null||doc.CanUndo;redo.Enabled=polygon!=null?polygonRedo.Count>0:doc.CanRedo;
+   string text=doc.Original.Width+" × "+doc.Original.Height+" px  ·  "+doc.Marks.Count+" anotações  ·  "+(image?"Imagem: arraste para mover  ·  cantos e bordas redimensionam (Alt: recorta)  ·  alça de cima gira (Shift: 15°)  ·  Del exclui":moveMode?"Mover: arraste um objeto  ·  Esc cancela":"V: selecionar e mover objetos  ·  Ctrl+V: colar imagem");
+   if(info.Text!=text)info.Text=text;
+  }
+  // Entra no modo ao vivo: tira do frame o objeto arrastado e tudo o que está acima dele (e qualquer prévia antiga).
+  // Fica de fora quando há desfoque envolvido, porque ele depende dos pixels de baixo em tamanho real.
+  bool StartLive(){
+   if(live)return true;
+   var item=LiveObject;
+   if(frame==null||textEditor!=null||item==null||item.Tool==Tool.Mosaic)return false;
+   int index=movePreview!=null?doc.Marks.IndexOf(selectedMark):doc.Marks.Count;
+   if(index<0)return false;
+   var above=new System.Collections.Generic.List<Mark>();
+   for(int i=index+1;i<doc.Marks.Count;i++){if(doc.Marks[i].Tool==Tool.Mosaic)return false;above.Add(doc.Marks[i]);}
+   var hidden=shown;
+   if(movePreview!=null){hidden=Join(hidden,Area(selectedMark));foreach(var m in above)hidden=Join(hidden,Area(m));}
+   live=true;liveAbove=above;liveScreen=Rectangle.Empty;shown=Rectangle.Empty;
+   float scale=canvas.ImageScale;CachePicture(item,scale);foreach(var m in above)CachePicture(m,scale);
+   liveHidden=Empty(hidden)?Rectangle.Empty:doc.RenderInto(frame,hidden,null,null,null,index);
+   if(!Empty(liveHidden))canvas.ImageChanged(liveHidden);
+   canvas.Overlay=DrawLive;
+   return true;
+  }
+  // Sai do modo ao vivo: o frame volta a mostrar o estado atual onde estava escondido, onde algo mudou e onde houver prévia.
+  void EndLive(Rectangle changed){
+   if(!live)return;
+   live=false;canvas.Overlay=null;liveAbove=null;
+   foreach(var picture in livePictures.Values)if(picture.Small!=null)picture.Small.Dispose();
+   livePictures.Clear();
+   foreach(var area in Merge(liveHidden,changed,PreviewArea()))canvas.ImageChanged(doc.RenderInto(frame,area,pending,selectedMark,movePreview));
+   canvas.Redraw(liveScreen);
+   liveHidden=Rectangle.Empty;liveScreen=Rectangle.Empty;shown=PreviewArea();
+  }
+  // Junta áreas que se sobrepõem quando a união não custa mais que redesenhar as duas: ao soltar, o lugar de onde o objeto
+  // saiu e o lugar onde ficou costumam se cobrir quase inteiros, e redesenhar duas vezes dobrava o tempo.
+  static System.Collections.Generic.List<Rectangle> Merge(params Rectangle[] areas){
+   var list=new System.Collections.Generic.List<Rectangle>();
+   foreach(var a in areas)if(!Empty(a))list.Add(a);
+   for(bool merged=true;merged;){
+    merged=false;
+    for(int i=0;i<list.Count&&!merged;i++)for(int j=i+1;j<list.Count&&!merged;j++){
+     var a=list[i];var b=list[j];var union=Rectangle.Union(a,b);
+     if((long)union.Width*union.Height<=(long)a.Width*a.Height+(long)b.Width*b.Height){list[i]=union;list.RemoveAt(j);merged=true;}
+    }
+   }
+   return list;
+  }
+  // Só a parte da tela por onde o objeto passou é pintada de novo (a moldura e as alças pedem a própria pintura ao mudar).
+  void InvalidateLive(){
+   var screen=canvas.ToScreen(Area(LiveObject));
+   if(!Empty(screen))screen.Inflate(2,2);
+   canvas.Redraw(Join(liveScreen,screen));liveScreen=screen;
+  }
+  void DrawLive(Graphics g){
+   if(LiveObject!=null)DrawLiveMark(g,LiveObject);
+   if(liveAbove!=null)foreach(var m in liveAbove)DrawLiveMark(g,m);
+  }
+  void DrawLiveMark(Graphics g,Mark m){
+   if(m.Tool==Tool.Image&&m.Picture!=null){LivePicture picture;if(livePictures.TryGetValue(m.Picture,out picture)&&picture.Small!=null)Document.DrawMark(g,m,picture.Small,picture.Scale);else Document.DrawMark(g,m,m.Picture,1);return;}
+   Document.DrawMark(g,m);
+  }
+  // Imagem colada bem maior que o tamanho em que aparece na tela ganha uma cópia reduzida para o arraste.
+  void CachePicture(Mark m,float screenScale){
+   if(m.Tool!=Tool.Image||m.Picture==null||livePictures.ContainsKey(m.Picture))return;
+   float factor=screenScale*m.PictureSize.Width/Math.Max(1,m.Source.Width);
+   var picture=new LivePicture();
+   if(factor<.9f)picture.Small=Document.ScalePicture(m.Picture,factor,out picture.Scale);
+   livePictures[m.Picture]=picture;
+  }
   void Down(object s,MouseEventArgs e){
    if(textEditor!=null){textEditor.Confirm();return;}
    // As alças da imagem selecionada vêm antes de tudo; a de girar fica acima da imagem e pode estar fora da área da captura.
-   if(moveMode&&e.Button==MouseButtons.Left){int grip=ImageGripAt(e.Location);if(grip>=0){imageGrip=grip;movePreview=null;canvas.Capture=true;return;}}
+   if(moveMode&&e.Button==MouseButtons.Left){int grip=ImageGripAt(e.Location);if(grip>=0){imageGrip=grip;altCropped=false;movePreview=null;canvas.Capture=true;return;}}
    if((selectedTool==Tool.Polygon||selectedTool==Tool.Face)&&!moveMode&&e.Button==MouseButtons.Left&&canvas.View.Contains(e.Location)){AddPolygonPoint(Geometry.ImagePoint(e.Location,canvas.View,doc.Original.Size));return;}
    if(e.Button!=MouseButtons.Left||!canvas.View.Contains(e.Location))return;
    var p=Geometry.ImagePoint(e.Location,canvas.View,doc.Original.Size);var pref=home.Prefs;
    canvas.Focus();
-   if(moveMode){selectedMark=doc.HitTest(p,HitTolerance());movePreview=null;moving=selectedMark!=null;moveStart=p;UpdateInspector();if(moving){canvas.Capture=true;canvas.Cursor=Cursors.SizeAll;}RefreshImage();return;}
+   if(moveMode){selectedMark=doc.HitTest(p,HitTolerance());movePreview=null;moving=selectedMark!=null;moveStart=p;UpdateInspector();if(moving){canvas.Capture=true;canvas.Cursor=Cursors.SizeAll;}RefreshPreview();return;}
    var mark=new Mark{Tool=selectedTool,A=p,B=p,Color=Color.FromArgb((int)(255*pref.Opacity/100.0),Color.FromArgb(pref.Color)),TextColor=Color.FromArgb(pref.StepTextColor),Width=pref.Thickness,Filled=pref.Filled,FontSize=pref.FontSize,FontFamily=pref.FontFamily,Number=doc.NextStep};
    if(selectedTool==Tool.Text){StartTextEdit(mark,true);return;}
-   if(selectedTool==Tool.Step){doc.Add(mark);Changed();return;}
+   if(selectedTool==Tool.Step){doc.Add(mark);ChangedIn(Area(mark));return;}
    mark.Points.Add(p);pending=mark;canvas.Capture=true;
   }
   float HitTolerance(){return 6f*canvas.DeviceDpi/96*doc.Original.Width/Math.Max(1,canvas.View.Width);}
   void MovePointer(object s,MouseEventArgs e){
    var p=Geometry.ImagePoint(e.Location,canvas.View,doc.Original.Size);
-   if(polygon!=null){var preview=OpenPreview(polygon);preview.Points.Add(p);pending=preview;RefreshImage();return;}
-   if(imageGrip>=0){movePreview=TransformedImage(selectedMark,imageGrip,ToImage(e.Location),(ModifierKeys&Keys.Shift)!=0);RefreshImage();return;}
-   if(moving){var delta=AnnotationGeometry.LimitMove(selectedMark,new Point(p.X-moveStart.X,p.Y-moveStart.Y),doc.Original.Size);movePreview=selectedMark.Translated(delta);RefreshImage();return;}
-   if(pending==null){if(moveMode){int grip=ImageGripAt(e.Location);canvas.Cursor=grip==4?Cursors.Hand:grip==0||grip==2?Cursors.SizeNWSE:grip==1||grip==3?Cursors.SizeNESW:canvas.View.Contains(e.Location)&&doc.HitTest(p,HitTolerance())!=null?Cursors.SizeAll:Cursors.Default;}return;}
-   pending.B=p;if(pending.Tool==Tool.Pencil)pending.Points.Add(pending.B);RefreshImage();
+   if(polygon!=null){var preview=OpenPreview(polygon);preview.Points.Add(p);pending=preview;Live();return;}
+   if(imageGrip>=0){var keys=Modifiers();bool crop=(keys&Keys.Alt)!=0&&imageGrip!=RotateGrip;altCropped|=crop;movePreview=TransformedImage(selectedMark,imageGrip,ToImage(e.Location),(keys&Keys.Shift)!=0,crop);Live();return;}
+   if(moving){var delta=AnnotationGeometry.LimitMove(selectedMark,new Point(p.X-moveStart.X,p.Y-moveStart.Y),doc.Original.Size);movePreview=selectedMark.Translated(delta);Live();return;}
+   if(pending==null){if(moveMode){int grip=ImageGripAt(e.Location);canvas.Cursor=grip==RotateGrip?Cursors.Hand:grip==0||grip==2?Cursors.SizeNWSE:grip==1||grip==3?Cursors.SizeNESW:grip==4||grip==6?Cursors.SizeNS:grip==5||grip==7?Cursors.SizeWE:canvas.View.Contains(e.Location)&&doc.HitTest(p,HitTolerance())!=null?Cursors.SizeAll:Cursors.Default;}return;}
+   pending.B=p;if(pending.Tool==Tool.Pencil)pending.Points.Add(pending.B);Live();
   }
   void Up(object s,MouseEventArgs e){if(polygon!=null)return;if(e.Button!=MouseButtons.Left||(!moving&&pending==null&&imageGrip<0))return;MovePointer(s,e);CommitInteraction();}
   void CommitInteraction(){
-   bool changed=false;
-   if(moving&&movePreview!=null)changed=doc.Move(selectedMark,new Point(movePreview.A.X-selectedMark.A.X,movePreview.A.Y-selectedMark.A.Y));
-   if(imageGrip>=0&&movePreview!=null)changed=doc.Place(selectedMark,movePreview.A,movePreview.PictureSize,movePreview.Angle);
+   bool changed=false;var area=Rectangle.Empty;
+   if(moving&&movePreview!=null){changed=doc.Move(selectedMark,new Point(movePreview.A.X-selectedMark.A.X,movePreview.A.Y-selectedMark.A.Y));area=Area(selectedMark);}
+   if(imageGrip>=0&&movePreview!=null){changed=doc.Place(selectedMark,movePreview.A,movePreview.PictureSize,movePreview.Angle,movePreview.Crop);area=Area(selectedMark);}
    imageGrip=-1;
-   if(pending!=null&&(pending.A!=pending.B||pending.Tool==Tool.Pencil)){doc.Add(pending);changed=true;}
-   moving=false;movePreview=null;pending=null;canvas.Capture=false;if(changed)Changed();else RefreshImage();
+   if(pending!=null&&(pending.A!=pending.B||pending.Tool==Tool.Pencil)){doc.Add(pending);changed=true;area=Area(pending);}
+   moving=false;movePreview=null;pending=null;canvas.Capture=false;if(changed)ChangedIn(area);else RefreshPreview();
   }
-  void CancelInteraction(){polygon=null;polygonRedo.Clear();imageGrip=-1;moving=false;movePreview=null;pending=null;canvas.Capture=false;RefreshImage();}
+  void CancelInteraction(){polygon=null;polygonRedo.Clear();imageGrip=-1;moving=false;movePreview=null;pending=null;canvas.Capture=false;RefreshPreview();}
   void EditDoubleClick(object sender,MouseEventArgs e){
    if(polygon!=null){FinishPolygon();return;}
    if(!moveMode||e.Button!=MouseButtons.Left||!canvas.View.Contains(e.Location))return;
    var mark=doc.HitTest(Geometry.ImagePoint(e.Location,canvas.View,doc.Original.Size),HitTolerance());
    if(mark==null||mark.Tool!=Tool.Text)return;
-   CancelInteraction();selectedMark=mark;UpdateInspector();RefreshImage();EditSelectedText();
+   CancelInteraction();selectedMark=mark;UpdateInspector();RefreshPreview();EditSelectedText();
   }
   void EditSelectedText(){
    if(selectedMark==null||selectedMark.Tool!=Tool.Text)return;
    StartTextEdit(selectedMark,false);
   }
   void DeleteSelected(){
-   if(selectedMark==null)return;CancelInteraction();if(doc.Delete(selectedMark))Changed();canvas.Focus();canvas.Cursor=Cursors.Default;
+   if(selectedMark==null)return;CancelInteraction();var area=Area(selectedMark);if(doc.Delete(selectedMark))ChangedIn(area);canvas.Focus();canvas.Cursor=Cursors.Default;
   }
   void History(bool forward){if(polygon!=null){StepPolygon(forward);return;}if(textEditor!=null)textEditor.Confirm();CancelInteraction();if(forward)doc.Redo();else doc.Undo();Changed();}
   void Save(){if(textEditor!=null)textEditor.Confirm();if(moving||pending!=null||imageGrip>=0)CommitInteraction();using(var dialog=new SaveFileDialog{Filter=KeepsTransparency?"PNG (*.png)|*.png":"PNG (*.png)|*.png|JPEG (*.jpg)|*.jpg|Bitmap (*.bmp)|*.bmp",FilterIndex=KeepsTransparency?1:home.Prefs.Format=="jpg"?2:home.Prefs.Format=="bmp"?3:1,InitialDirectory=home.Prefs.Folder,FileName="MyShot-"+DateTime.Now.ToString("yyyyMMdd-HHmmss"),AddExtension=true,OverwritePrompt=true}){if(dialog.ShowDialog(this)!=DialogResult.OK)return;try{doc.Save(dialog.FileName);dirty=false;Close();}catch(Exception e){UI.Error(this,e);}}}
@@ -173,14 +300,19 @@ namespace MyShot {
    if(key==(Keys.Control|Keys.Z)){History(false);return true;}if(key==(Keys.Control|Keys.Y)||key==(Keys.Control|Keys.Shift|Keys.Z)){History(true);return true;}
    if(key==Keys.V&&!(ActiveControl is TextBoxBase)&&!(ActiveControl is UpDownBase)){SelectMove();return true;}
    if(key==Keys.Delete&&moveMode&&selectedMark!=null&&!(ActiveControl is TextBoxBase)&&!(ActiveControl is UpDownBase)){DeleteSelected();return true;}
-   if(moveMode&&selectedMark!=null&&canvas.Focused){Keys code=key&Keys.KeyCode;Keys modifiers=key&Keys.Modifiers;if((modifiers==Keys.None||modifiers==Keys.Shift)&&(code==Keys.Left||code==Keys.Right||code==Keys.Up||code==Keys.Down)){if(moving)CommitInteraction();int step=modifiers==Keys.Shift?10:1;var delta=new Point(code==Keys.Left?-step:code==Keys.Right?step:0,code==Keys.Up?-step:code==Keys.Down?step:0);if(doc.Move(selectedMark,delta))Changed();return true;}}
+   if(moveMode&&selectedMark!=null&&canvas.Focused){Keys code=key&Keys.KeyCode;Keys modifiers=key&Keys.Modifiers;if((modifiers==Keys.None||modifiers==Keys.Shift)&&(code==Keys.Left||code==Keys.Right||code==Keys.Up||code==Keys.Down)){if(moving)CommitInteraction();int step=modifiers==Keys.Shift?10:1;var delta=new Point(code==Keys.Left?-step:code==Keys.Right?step:0,code==Keys.Up?-step:code==Keys.Down?step:0);var before=Area(selectedMark);if(doc.Move(selectedMark,delta))ChangedIn(Join(before,Area(selectedMark)));return true;}}
    if(key==Keys.Escape){
     if(pending!=null||moving||imageGrip>=0)CancelInteraction();
-    else if(selectedMark!=null){selectedMark=null;UpdateInspector();RefreshImage();}
+    else if(selectedMark!=null){selectedMark=null;UpdateInspector();RefreshPreview();}
     else Close();
     return true;
    }
    return base.ProcessCmdKey(ref msg,key);
+  }
+  // Soltar o Alt depois de recortar abriria o menu da janela (SC_KEYMENU sem tecla); esse caso é ignorado.
+  protected override void WndProc(ref Message m){
+   if(m.Msg==0x0112&&(m.WParam.ToInt64()&0xFFF0)==0xF100&&m.LParam==IntPtr.Zero&&altCropped){altCropped=false;return;}
+   base.WndProc(ref m);
   }
   protected override void Dispose(bool disposing){if(disposing){Theme.DisposeImages(this);doc.Dispose();if(canvas.Image!=null){canvas.Image.Dispose();canvas.Image=null;}}base.Dispose(disposing);}
   // Colar imagem: entra por cima de tudo, centralizada, já selecionada para mover, redimensionar e girar.
@@ -192,23 +324,27 @@ namespace MyShot {
    if(picture==null){info.Text="Nada para colar: copie uma imagem ou um print e tente de novo.";return;}
    var mark=new Mark{Tool=Tool.Image,Picture=picture,PictureSize=PictureGeometry.Fit(picture.Size,doc.Original.Size),A=new Point(doc.Original.Width/2,doc.Original.Height/2)};mark.B=mark.A;
    doc.Add(mark);
-   moveMode=true;selectedMark=mark;movePreview=null;UpdateInspector();canvas.Cursor=Cursors.Default;canvas.Focus();Changed();
+   moveMode=true;selectedMark=mark;movePreview=null;UpdateInspector();canvas.Cursor=Cursors.Default;canvas.Focus();ChangedIn(Area(mark));
   }
   bool ImageSelected{get{return moveMode&&selectedMark!=null&&selectedMark.Tool==Tool.Image;}}
+  // Alças da imagem colada: 0 a 3 cantos, 4 a 7 meio das bordas (cima, direita, baixo, esquerda), RotateGrip a alça de girar.
+  const int RotateGrip=8;
   int ImageGripAt(Point location){
    if(!ImageSelected)return -1;
-   PointF knob;var frame=canvas.ScreenFrame(out knob);if(frame==null)return -1;
+   PointF knob;var handles=canvas.ScreenHandles(out knob);if(handles==null)return -1;
    float radius=Dip(9);
-   if(Distance(location,knob)<=radius)return 4;
-   for(int i=0;i<4;i++)if(Distance(location,frame[i])<=radius)return i;
-   return -1;
+   if(Distance(location,knob)<=radius)return RotateGrip;
+   int best=-1;float nearest=radius;
+   for(int i=0;i<handles.Length;i++){float d=Distance(location,handles[i]);if(d<=nearest){best=i;nearest=d;}}
+   return best;
   }
   static float Distance(Point a,PointF b){float dx=a.X-b.X,dy=a.Y-b.Y;return (float)Math.Sqrt(dx*dx+dy*dy);}
   // Ponto da tela em coordenadas da captura, sem prender à borda (redimensionar e girar podem passar dela).
   PointF ToImage(Point p){var v=canvas.View;return new PointF((p.X-v.X)*(float)doc.Original.Width/Math.Max(1,v.Width),(p.Y-v.Y)*(float)doc.Original.Height/Math.Max(1,v.Height));}
-  static Mark TransformedImage(Mark start,int grip,PointF mouse,bool snap){
+  static Mark TransformedImage(Mark start,int grip,PointF mouse,bool snap,bool crop){
    var preview=start.Translated(Point.Empty);
-   if(grip==4)preview.Angle=PictureGeometry.Rotation(start.A,mouse,snap);
+   if(grip==RotateGrip)preview.Angle=PictureGeometry.Rotation(start.A,mouse,snap);
+   else if(crop){Point center;SizeF size;RectangleF area;PictureGeometry.CropTo(start,grip,mouse,8,out center,out size,out area);preview.Translate(new Point(center.X-start.A.X,center.Y-start.A.Y));preview.PictureSize=size;preview.Crop=area;}
    else{Point center;SizeF size;PictureGeometry.Scale(start,grip,mouse,8,out center,out size);preview.Translate(new Point(center.X-start.A.X,center.Y-start.A.Y));preview.PictureSize=size;}
    return preview;
   }
@@ -218,26 +354,26 @@ namespace MyShot {
    if(polygon==null){
     var pref=home.Prefs;
     polygon=new Mark{Tool=selectedTool==Tool.Face?Tool.Face:Tool.Polygon,A=p,B=p,Color=Color.FromArgb((int)(255*pref.Opacity/100.0),Color.FromArgb(pref.Color)),Width=pref.Thickness,Filled=pref.Filled};
-    polygon.Points.Add(p);pending=OpenPreview(polygon);RefreshImage();
+    polygon.Points.Add(p);pending=OpenPreview(polygon);RefreshPreview();
     return;
    }
    var last=polygon.Points[polygon.Points.Count-1];
    if(Math.Abs(p.X-last.X)<=3&&Math.Abs(p.Y-last.Y)<=3)return;
    var first=polygon.Points[0];
    if(polygon.Points.Count>=3&&Math.Abs(p.X-first.X)<=HitTolerance()&&Math.Abs(p.Y-first.Y)<=HitTolerance()){FinishPolygon();return;}
-   polygon.Points.Add(p);polygonRedo.Clear();pending=OpenPreview(polygon);RefreshImage();
+   polygon.Points.Add(p);polygonRedo.Clear();pending=OpenPreview(polygon);RefreshPreview();
   }
   void FinishPolygon(){
    var done=polygon;polygon=null;polygonRedo.Clear();pending=null;
-   if(done!=null&&done.Points.Count>=3){doc.Add(done);Changed();}else RefreshImage();
+   if(done!=null&&done.Points.Count>=3){doc.Add(done);ChangedIn(Area(done));}else RefreshPreview();
   }
-  void CancelPolygon(){polygon=null;polygonRedo.Clear();pending=null;RefreshImage();}
+  void CancelPolygon(){polygon=null;polygonRedo.Clear();pending=null;RefreshPreview();}
   // Desfazer/Refazer com polígono ou face em andamento age só no último vértice, sem tocar nas anotações já concluídas.
   void StepPolygon(bool forward){
    if(forward){if(polygonRedo.Count==0)return;polygon.Points.Add(polygonRedo.Pop());}
    else if(polygon.Points.Count>1){int last=polygon.Points.Count-1;polygonRedo.Push(polygon.Points[last]);polygon.Points.RemoveAt(last);}
    else{CancelPolygon();return;}
-   pending=OpenPreview(polygon);RefreshImage();
+   pending=OpenPreview(polygon);RefreshPreview();
   }
   // Face aberta enquanto é desenhada: aparece como linha, sem fechar o contorno.
   static Mark OpenPreview(Mark m){var copy=m.Translated(Point.Empty);if(copy.Tool==Tool.Face)copy.Tool=Tool.Pencil;return copy;}
@@ -258,7 +394,7 @@ namespace MyShot {
    textEditor=new InlineTextEditor(style,scale,TextPreview,TextConfirmed,TextCancelled);
    textEditor.DragBegin=BeginTextDrag;textEditor.DragTo=TextDragTo;
    canvas.Controls.Add(textEditor);textEditor.BringToFront();
-   PlaceTextEditor();RefreshImage();
+   PlaceTextEditor();RefreshPreview();
    textEditor.Box.Focus();
   }
   void PlaceTextEditor(){
@@ -277,7 +413,7 @@ namespace MyShot {
    textTarget.Translate(new Point(textSnapshot.A.X-textTarget.A.X,textSnapshot.A.Y-textTarget.A.Y));
    textTarget.Text=textSnapshot.Text;textTarget.Color=textSnapshot.Color;textTarget.FontFamily=textSnapshot.FontFamily;textTarget.FontSize=textSnapshot.FontSize;textTarget.Bold=textSnapshot.Bold;
   }
-  void TextPreview(InlineTextEditor.Style s){ApplyStyle(s);PlaceTextEditor();RefreshImage();}
+  void TextPreview(InlineTextEditor.Style s){ApplyStyle(s);PlaceTextEditor();RefreshPreview();}
   // Alça de arrasto da barra: move o texto ao vivo, na proporção da tela.
   Point textDragStart,textDragOrigin;
   void BeginTextDrag(){textDragStart=System.Windows.Forms.Cursor.Position;textDragOrigin=textTarget.A;}
@@ -285,22 +421,23 @@ namespace MyShot {
    float scale=canvas.View.Width/(float)doc.Original.Width;
    var origin=new Point(textDragOrigin.X+(int)Math.Round((screen.X-textDragStart.X)/scale),textDragOrigin.Y+(int)Math.Round((screen.Y-textDragStart.Y)/scale));
    textTarget.Translate(new Point(origin.X-textTarget.A.X,origin.Y-textTarget.A.Y));
-   PlaceTextEditor();RefreshImage();
+   PlaceTextEditor();RefreshPreview();
   }
   void TextConfirmed(InlineTextEditor.Style s){
    var target=textTarget;bool isNew=textIsNew;
    if(isNew){
-    ApplyStyle(s);pending=null;EndText();doc.Add(target);Changed();
+    ApplyStyle(s);pending=null;EndText();doc.Add(target);ChangedIn(Area(target));
    }else{
     var origin=target.A;ApplySnapshot();
     bool changed=doc.EditTextStyle(target,s.Text,Color.FromArgb(textSnapshot.Color.A,s.Color),s.Family,s.Size,s.Bold,origin);
     EndText();
-    if(changed)Changed();else RefreshImage();
+    if(changed)ChangedIn(Area(target));else RefreshPreview(Area(target));
    }
   }
   void TextCancelled(){
    if(textIsNew)pending=null;else ApplySnapshot();
-   EndText();RefreshImage();
+   var restored=textIsNew?Rectangle.Empty:Area(textTarget);
+   EndText();RefreshPreview(restored);
   }
   void EndText(){
    if(textEditor==null)return;

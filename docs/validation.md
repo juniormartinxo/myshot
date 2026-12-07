@@ -20,13 +20,13 @@ Os testes automáticos (`scripts\build.ps1 -Test`) cobrem a lógica e a renderiz
 
 ## Editor
 
-- Cada ferramenta: desenhe uma forma e confira a prévia durante o arraste e o resultado após soltar.
+- Cada ferramenta: desenhe uma forma e confira a prévia durante o arraste e o resultado após soltar. Numa captura grande (desktop inteiro), arrastar e redimensionar objetos deve acompanhar o mouse sem travar.
 - Polígono: clique três vértices, solte o botão entre os cliques, feche no primeiro ponto. A linha de prévia deve continuar até o fechamento.
 - Face: três vértices não fecham a face. Enter fecha. A face seguinte deve encaixar num vértice já criado.
 - Texto: crie um texto, altere cor, fonte, tamanho e negrito pela barra. A alça de pontos deve mover o texto. Enter confirma; Esc cancela e restaura.
 - Etapa: confira a cor de fundo, a cor da fonte e o número centralizado, também com tamanho de fonte grande.
 - Mover (V): selecione, arraste, use as setas, exclua com Del.
-- Colar imagem: copie outro print (ou uma imagem) e aperte Ctrl+V no editor. A imagem deve entrar centralizada, com moldura, alças nos cantos e a alça de girar. Mova, redimensione pelos cantos, gire (com e sem Shift) e confira que cada ação volta com um Ctrl+Z. Salve e confira a imagem colada no arquivo.
+- Colar imagem: copie outro print (ou uma imagem) e aperte Ctrl+V no editor. A imagem deve entrar centralizada, com moldura, alças nos cantos e a alça de girar. Mova, redimensione pelos cantos, recorte com Alt + canto e com Alt + meio de cada borda (soltar o Alt não deve abrir o menu da janela), gire (com e sem Shift) e confira que cada ação volta com um Ctrl+Z. Salve e confira a imagem colada no arquivo.
 - Desfazer e refazer (Ctrl+Z, Ctrl+Y) devem reverter cada ação, inclusive edições de texto.
 - Salvar (Ctrl+S) e copiar (Ctrl+C): confira o arquivo gerado e a imagem colada em outro aplicativo.
 
