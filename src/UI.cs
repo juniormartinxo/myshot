@@ -153,6 +153,17 @@ namespace MyShot {
  internal sealed class Canvas : Control {
   internal Bitmap Image;
   internal RectangleF? SelectedBounds {get;set;}
+  // Cantos da imagem colada selecionada (coordenadas da captura): desenha moldura girada, alças de canto e alça de girar.
+  internal PointF[] Frame;
+  internal PointF[] ScreenFrame(out PointF knob){
+   knob=PointF.Empty;if(Frame==null||Image==null)return null;
+   var v=View;float sx=(float)v.Width/Image.Width,sy=(float)v.Height/Image.Height;
+   var f=Array.ConvertAll(Frame,p=>new PointF(v.X+p.X*sx,v.Y+p.Y*sy));
+   var top=new PointF((f[0].X+f[1].X)/2,(f[0].Y+f[1].Y)/2);var center=new PointF((f[0].X+f[2].X)/2,(f[0].Y+f[2].Y)/2);
+   float dx=top.X-center.X,dy=top.Y-center.Y,length=(float)Math.Sqrt(dx*dx+dy*dy);if(length<1){dx=0;dy=-1;length=1;}
+   float gap=28f*DeviceDpi/96;knob=new PointF(top.X+dx/length*gap,top.Y+dy/length*gap);
+   return f;
+  }
   // Espaço reservado no topo para a barra flutuante do editor, sem cobrir a imagem.
   internal int TopInset=16;
   internal Rectangle View {get{return Image==null?Rectangle.Empty:Geometry.Fit(Image.Size,Rectangle.FromLTRB(16,TopInset,ClientRectangle.Width-16,ClientRectangle.Height-16));}}
@@ -160,6 +171,17 @@ namespace MyShot {
   protected override void OnPaint(PaintEventArgs e){
    base.OnPaint(e);if(Image==null||ClientSize.Width<35||ClientSize.Height<35)return;var shadow=View;shadow.Offset(2,3);using(var b=new SolidBrush(Color.FromArgb(110,Color.Black)))e.Graphics.FillRectangle(b,shadow);e.Graphics.InterpolationMode=InterpolationMode.HighQualityBicubic;e.Graphics.PixelOffsetMode=PixelOffsetMode.HighQuality;e.Graphics.DrawImage(Image,View);using(var p=new Pen(Theme.Border))e.Graphics.DrawRectangle(p,View);
    if(SelectedBounds.HasValue){var bounds=SelectedBounds.Value;var view=View;float sx=(float)view.Width/Image.Width,sy=(float)view.Height/Image.Height;var r=new RectangleF(view.X+bounds.X*sx,view.Y+bounds.Y*sy,Math.Max(1,bounds.Width*sx),Math.Max(1,bounds.Height*sy));r.Inflate(3,3);var state=e.Graphics.Save();e.Graphics.SetClip(Rectangle.Inflate(view,5,5));using(var backdrop=new Pen(Theme.Canvas,3))e.Graphics.DrawRectangle(backdrop,r.X,r.Y,r.Width,r.Height);using(var pen=new Pen(Theme.Accent,1.5f)){pen.DashStyle=DashStyle.Dash;e.Graphics.DrawRectangle(pen,r.X,r.Y,r.Width,r.Height);}e.Graphics.Restore(state);}
+   PointF knob;var frame=ScreenFrame(out knob);
+   if(frame!=null){
+    var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;float s=8f*DeviceDpi/96;
+    var top=new PointF((frame[0].X+frame[1].X)/2,(frame[0].Y+frame[1].Y)/2);
+    using(var backdrop=new Pen(Theme.Canvas,3)){g.DrawPolygon(backdrop,frame);g.DrawLine(backdrop,top,knob);}
+    using(var pen=new Pen(Theme.Accent,1.5f)){g.DrawLine(pen,top,knob);pen.DashStyle=DashStyle.Dash;g.DrawPolygon(pen,frame);}
+    using(var fill=new SolidBrush(Color.White))using(var edge=new Pen(Theme.Accent,1.5f)){
+     foreach(var c in frame){g.FillRectangle(fill,c.X-s/2,c.Y-s/2,s,s);g.DrawRectangle(edge,c.X-s/2,c.Y-s/2,s,s);}
+     g.FillEllipse(fill,knob.X-s*.7f,knob.Y-s*.7f,s*1.4f,s*1.4f);g.DrawEllipse(edge,knob.X-s*.7f,knob.Y-s*.7f,s*1.4f,s*1.4f);
+    }
+   }
   }
  }
  internal sealed class SettingsDialog : Form {

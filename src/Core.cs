@@ -72,7 +72,8 @@ namespace MyShot {
    } finally { if(File.Exists(temp))File.Delete(temp); }
   }
  }
- internal enum Tool { Line, Rectangle, Ellipse, Arrow, Pencil, Text, Mosaic, Step, Polygon, Face }
+ // Image não é ferramenta da barra: é a imagem colada por cima (Ctrl+V ou "Colar imagem").
+ internal enum Tool { Line, Rectangle, Ellipse, Arrow, Pencil, Text, Mosaic, Step, Polygon, Face, Image }
  internal sealed class Mark {
   internal Tool Tool;
   internal Point A,B;
@@ -86,6 +87,10 @@ namespace MyShot {
   internal bool Bold;
   internal Color TextColor=Color.White;
   internal int Number;
+  // Imagem colada: A é o centro; PictureSize é o tamanho exibido (em pixels da captura) e Angle a rotação em graus.
+  internal Bitmap Picture;
+  internal SizeF PictureSize;
+  internal float Angle;
   internal Rectangle Rect { get { return Geometry.Between(A,B); } }
   internal Mark Translated(Point delta){var copy=(Mark)MemberwiseClone();copy.Points=new List<Point>(Points);copy.Translate(delta);return copy;}
   internal void Translate(Point delta){A.Offset(delta);B.Offset(delta);for(int i=0;i<Points.Count;i++){var p=Points[i];p.Offset(delta);Points[i]=p;}}
@@ -110,7 +115,9 @@ namespace MyShot {
   internal bool CanRedo {get{return redo.Count>0;}}
   internal int NextStep {get {int n=1;foreach(var m in Marks)if(m.Tool==Tool.Step)n=Math.Max(n,m.Number+1);return n;}}
   internal Document(Bitmap source) {Original=(Bitmap)source.Clone();}
-  internal void Add(Mark mark) {int index=Marks.Count;Marks.Add(mark);Record(new Edit{Undo=()=>Marks.Remove(mark),Redo=()=>Marks.Insert(index,mark)});}
+  // Imagens coladas pertencem ao documento (inclusive as que só existem no histórico) e são liberadas com ele.
+  readonly HashSet<Bitmap> pictures=new HashSet<Bitmap>();
+  internal void Add(Mark mark) {if(mark.Picture!=null)pictures.Add(mark.Picture);int index=Marks.Count;Marks.Add(mark);Record(new Edit{Undo=()=>Marks.Remove(mark),Redo=()=>Marks.Insert(index,mark)});}
   void Record(Edit edit){undo.Push(edit);redo.Clear();}
   internal bool Move(Mark mark,Point delta){
    if(!Marks.Contains(mark))return false;delta=AnnotationGeometry.LimitMove(mark,delta,Original.Size);if(delta==Point.Empty)return false;
@@ -134,6 +141,16 @@ namespace MyShot {
    Record(new Edit{
     Undo=()=>apply(previousText,previousColor,previousFamily,previousSize,previousBold,previousOrigin),
     Redo=()=>apply(text,color,family,size,bold,origin)});
+   return true;
+  }
+  // Posição, tamanho e rotação de uma imagem colada mudam juntos e voltam com um único Desfazer.
+  internal bool Place(Mark mark,Point center,SizeF size,float angle){
+   if(!Marks.Contains(mark)||mark.Tool!=Tool.Image||size.Width<1||size.Height<1)return false;
+   Point previousCenter=mark.A;SizeF previousSize=mark.PictureSize;float previousAngle=mark.Angle;
+   if(previousCenter==center&&previousSize==size&&previousAngle==angle)return false;
+   Action<Point,SizeF,float> apply=(c,z,a)=>{mark.Translate(new Point(c.X-mark.A.X,c.Y-mark.A.Y));mark.PictureSize=z;mark.Angle=a;};
+   apply(center,size,angle);
+   Record(new Edit{Undo=()=>apply(previousCenter,previousSize,previousAngle),Redo=()=>apply(center,size,angle)});
    return true;
   }
   internal Mark HitTest(Point point,float tolerance){for(int i=Marks.Count-1;i>=0;i--)if(AnnotationGeometry.Hit(Marks[i],point,tolerance))return Marks[i];return null;}
@@ -160,6 +177,7 @@ namespace MyShot {
      }
     return;
    }
+   if(m.Tool==Tool.Image){using(var g=Graphics.FromImage(b))DrawPicture(g,m);return;}
    using(var g=Graphics.FromImage(b))using(var pen=new Pen(m.Color,m.Width))using(var brush=new SolidBrush(m.Color)) {
     g.SmoothingMode=SmoothingMode.AntiAlias; g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
     pen.StartCap=LineCap.Round;pen.EndCap=LineCap.Round;pen.LineJoin=LineJoin.Round;
@@ -185,8 +203,21 @@ namespace MyShot {
     }
    }
   }
+  static void DrawPicture(Graphics g,Mark m){
+   if(m.Picture==null||m.PictureSize.Width<1||m.PictureSize.Height<1)return;
+   var source=new Rectangle(Point.Empty,m.Picture.Size);
+   // No tamanho original e sem rotação, a imagem colada entra pixel a pixel, sem reamostragem.
+   if(m.Angle==0&&m.PictureSize==(SizeF)m.Picture.Size){
+    g.InterpolationMode=InterpolationMode.NearestNeighbor;g.PixelOffsetMode=PixelOffsetMode.Half;g.CompositingMode=CompositingMode.SourceOver;
+    g.DrawImage(m.Picture,new Rectangle(PictureGeometry.ExactOrigin(m),m.Picture.Size),source,GraphicsUnit.Pixel);return;
+   }
+   var corners=PictureGeometry.Corners(m);
+   g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;g.SmoothingMode=SmoothingMode.AntiAlias;
+   // TileFlipXY evita a borda escurecida que a reamostragem puxa de fora da imagem.
+   using(var attributes=new ImageAttributes()){attributes.SetWrapMode(WrapMode.TileFlipXY);g.DrawImage(m.Picture,new[]{corners[0],corners[1],corners[3]},source,GraphicsUnit.Pixel,attributes);}
+  }
   internal void Save(string path) {using(var b=Render(null)) ImageOutput.Save(b,path);}
-  public void Dispose(){Original.Dispose();}
+  public void Dispose(){Original.Dispose();foreach(var picture in pictures)picture.Dispose();pictures.Clear();}
  }
  internal static class ImageOutput {
   internal static void Save(Bitmap bitmap,string path) {

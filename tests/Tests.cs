@@ -23,10 +23,61 @@ namespace MyShot {
    Check(inline!=null,"inline text editor opened");
    interact(inline);
   }
+  // Imagem colada nos testes por ferramenta: 140×80 centrada em A, com pixels diferentes da captura.
+  static Bitmap TestPicture(int width,int height){var p=new Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format32bppArgb);for(int y=0;y<height;y++)for(int x=0;x<width;x++)p.SetPixel(x,y,Color.FromArgb(255,(x*7)%256,30,200-(y%100)));return p;}
+  static void Dress(Mark m){if(m.Tool!=Tool.Image)return;m.Picture=TestPicture(140,80);m.PictureSize=new SizeF(140,80);}
+  static void ImagePaste(Bitmap source,string output){
+   var m=new Mark{Tool=Tool.Image,A=new Point(200,100),PictureSize=new SizeF(100,50)};Point center;SizeF size;
+   PictureGeometry.Scale(m,2,new PointF(350,175),8,out center,out size);
+   Check(size==new SizeF(200,100)&&center==new Point(250,125),"corner drag scales the pasted image keeping proportion and the opposite corner");
+   PictureGeometry.Scale(m,2,new PointF(150,75),8,out center,out size);Check(size.Height==8&&size.Width==16,"pasted image cannot shrink below the minimum side");
+   Check(PictureGeometry.Rotation(Point.Empty,new PointF(10,0),false)==90&&PictureGeometry.Rotation(Point.Empty,new PointF(0,-10),false)==0&&PictureGeometry.Rotation(Point.Empty,new PointF(10,1),true)==90,"rotation handle angle follows the mouse and snaps to 15 degrees");
+   m.Angle=90;Check(PictureGeometry.Contains(m,new PointF(200,140),0)&&!PictureGeometry.Contains(m,new PointF(240,100),0),"rotated pasted image is hit by its rotated shape");
+   var fit=PictureGeometry.Fit(new Size(2000,1000),new Size(640,400));Check(fit.Width<=576&&Math.Abs(fit.Width/fit.Height-2)<.01&&PictureGeometry.Fit(new Size(80,60),new Size(640,400))==new SizeF(80,60),"large pasted images shrink to fit, small ones keep their size");
+   using(var doc=new Document(source)){
+    var picture=TestPicture(61,41);var mark=new Mark{Tool=Tool.Image,Picture=picture,PictureSize=new SizeF(61,41),A=new Point(320,200)};mark.B=mark.A;
+    using(var empty=doc.Render(null)){
+     doc.Add(mark);
+     using(var placed=doc.Render(null)){
+      var origin=PictureGeometry.ExactOrigin(mark);bool exact=true;for(int y=0;y<41;y++)for(int x=0;x<61;x++)if(placed.GetPixel(origin.X+x,origin.Y+y)!=picture.GetPixel(x,y))exact=false;
+      Check(exact,"pasted image at original size keeps every pixel");
+      Check(doc.Place(mark,new Point(300,180),new SizeF(122,82),30)&&mark.A==new Point(300,180)&&mark.Angle==30,"pasted image can be moved, resized and rotated");
+      using(var transformed=doc.Render(null))Check(!Same(placed,transformed),"transformed pasted image changes exported pixels");
+      doc.Undo();using(var undone=doc.Render(null))Check(mark.A==new Point(320,200)&&mark.PictureSize==new SizeF(61,41)&&mark.Angle==0&&Same(placed,undone),"one undo restores position, size and rotation");
+      Check(!doc.Place(mark,mark.A,mark.PictureSize,mark.Angle)&&doc.CanRedo,"unchanged placement keeps redo");
+      doc.Redo();Check(mark.Angle==30&&mark.PictureSize==new SizeF(122,82),"redo reapplies the transformation");
+      doc.Undo();doc.Undo();using(var removed=doc.Render(null))Check(doc.Marks.Count==0&&Same(empty,removed),"undoing the paste removes the image");
+     }
+    }
+   }
+   using(var home=new Home())using(var editor=new Editor(source,home)){
+    editor.Show();editor.Size=editor.MinimumSize;Application.DoEvents();var canvas=Find<Canvas>(editor);
+    var doc=(Document)typeof(Editor).GetField("doc",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(editor);
+    using(var clip=TestPicture(80,60))Clipboard.SetImage(clip);
+    Key(editor,Keys.Control|Keys.V);
+    Check(doc.Marks.Count==1&&doc.Marks[0].Tool==Tool.Image&&doc.Marks[0].PictureSize==new SizeF(80,60),"Ctrl+V pastes the clipboard image over the capture at original size");
+    Check(canvas.Frame!=null&&canvas.SelectedBounds==null,"pasted image is selected with resize and rotate handles");
+    var mark=doc.Marks[0];PointF knob;var frame=canvas.ScreenFrame(out knob);
+    var corner=Point.Round(frame[2]);var outward=new Point(corner.X+40,corner.Y+30);
+    Mouse(canvas,"Down",corner);Mouse(canvas,"Move",outward);Check(mark.PictureSize==new SizeF(80,60),"resize preview does not commit before release");Mouse(canvas,"Up",outward);
+    Check(mark.PictureSize.Width>80&&Math.Abs(mark.PictureSize.Width/mark.PictureSize.Height-80f/60)<.01,"dragging a corner enlarges the pasted image keeping proportion");
+    frame=canvas.ScreenFrame(out knob);var middle=new PointF((frame[0].X+frame[2].X)/2,(frame[0].Y+frame[2].Y)/2);var right=new Point((int)middle.X+200,(int)Math.Round(middle.Y));
+    Mouse(canvas,"Down",Point.Round(knob));Mouse(canvas,"Move",right);Mouse(canvas,"Up",right);
+    Check(Math.Abs(mark.Angle-90)<1.5,"rotation handle turns the pasted image");Snapshot(editor,output,"editor-pasted-image.png");
+    var before=mark.A;var inside=Point.Round(middle);var dragged=new Point(inside.X-30,inside.Y-20);
+    Mouse(canvas,"Down",inside);Mouse(canvas,"Move",dragged);Mouse(canvas,"Up",dragged);
+    Check(mark.A!=before,"dragging inside moves the pasted image");
+    Key(editor,Keys.Control|Keys.Z);Check(mark.A==before&&Math.Abs(mark.Angle-90)<1.5,"undo reverts only the move");
+    Key(editor,Keys.Control|Keys.Z);Check(mark.Angle==0&&mark.PictureSize.Width>80,"undo reverts only the rotation");
+    Key(editor,Keys.Control|Keys.Z);Check(mark.PictureSize==new SizeF(80,60),"undo reverts only the resize");
+    Key(editor,Keys.Control|Keys.Z);Check(doc.Marks.Count==0,"undo removes the pasted image");
+    Clipboard.Clear();
+   }
+  }
   static void Editing(Bitmap source,string output){
    foreach(Tool tool in Enum.GetValues(typeof(Tool)))using(var doc=new Document(source)){
     var bottom=new Mark{Tool=Tool.Rectangle,A=new Point(70,70),B=new Point(270,220),Color=Color.Green,Width=4,Filled=true};
-    var mark=new Mark{Tool=tool,A=new Point(100,100),B=new Point(240,180),Color=Color.Red,Width=5,Text="Anotação",FontSize=24,Number=1};mark.Points.Add(mark.A);mark.Points.Add(mark.B);
+    var mark=new Mark{Tool=tool,A=new Point(100,100),B=new Point(240,180),Color=Color.Red,Width=5,Text="Anotação",FontSize=24,Number=1};mark.Points.Add(mark.A);mark.Points.Add(mark.B);Dress(mark);
     var top=new Mark{Tool=Tool.Ellipse,A=new Point(170,110),B=new Point(260,190),Color=Color.Blue,Width=4,Filled=true};doc.Add(bottom);doc.Add(top);
     using(var without=doc.Render(null)){
      doc.Undo();doc.Add(mark);doc.Add(top);
@@ -116,7 +167,7 @@ namespace MyShot {
   static void Snapshot(Editor editor,string output,string name){Application.DoEvents();using(var image=new Bitmap(editor.Width,editor.Height)){editor.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));image.Save(Path.Combine(output,name));}}
   static void Movement(Bitmap source,string output){
    foreach(Tool tool in Enum.GetValues(typeof(Tool)))using(var doc=new Document(source)){
-    var mark=new Mark{Tool=tool,A=new Point(100,100),B=new Point(240,180),Color=Color.FromArgb(200,230,50,70),Width=5,Text="Texto\nem duas linhas",FontSize=24,Number=1};mark.Points.Add(mark.A);mark.Points.Add(new Point(160,140));mark.Points.Add(mark.B);doc.Add(mark);
+    var mark=new Mark{Tool=tool,A=new Point(100,100),B=new Point(240,180),Color=Color.FromArgb(200,230,50,70),Width=5,Text="Texto\nem duas linhas",FontSize=24,Number=1};mark.Points.Add(mark.A);mark.Points.Add(new Point(160,140));mark.Points.Add(mark.B);Dress(mark);doc.Add(mark);
     Point hit=tool==Tool.Text?new Point(110,110):tool==Tool.Step?mark.A:new Point(170,140);
     Check(doc.HitTest(hit,6)==mark,tool+" can be selected");
     var delta=new Point(35,25);var moved=mark.Translated(delta);
@@ -331,12 +382,13 @@ namespace MyShot {
      for(int y=0;y<source.Height;y++)for(int x=0;x<source.Width;x++)source.SetPixel(x,y,Color.FromArgb(x%256,y%256,(x+y)%256));
      source.Save(Path.Combine(output,"fixture.png"));
      Movement(source,output);
+     ImagePaste(source,output);
      Editing(source,output);
      SidebarFlow(source,output);
      using(var doc=new Document(source)){
       using(var b=doc.Render(null))Check(Same(source,b),"unannotated image preserves every pixel");
       foreach(Tool t in Enum.GetValues(typeof(Tool))){
-       var m=new Mark{Tool=t,A=new Point(100,100),B=new Point(240,180),Color=Color.FromArgb(200,240,30,50),Width=5,Text="MyShot 123",Number=doc.NextStep,FontSize=24};m.Points.Add(m.A);m.Points.Add(new Point(150,150));m.Points.Add(m.B);
+       var m=new Mark{Tool=t,A=new Point(100,100),B=new Point(240,180),Color=Color.FromArgb(200,240,30,50),Width=5,Text="MyShot 123",Number=doc.NextStep,FontSize=24};m.Points.Add(m.A);m.Points.Add(new Point(150,150));m.Points.Add(m.B);Dress(m);
        using(var before=doc.Render(null)){
         doc.Add(m);using(var after=doc.Render(null)){Check(!Same(before,after),t+" changes exported pixels");doc.Undo();using(var undone=doc.Render(null))Check(Same(before,undone),t+" undo restores exact pixels");doc.Redo();using(var redone=doc.Render(null))Check(Same(after,redone),t+" redo restores exact pixels");}
        }
