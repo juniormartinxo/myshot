@@ -10,7 +10,7 @@ namespace MyShot {
   static void Check(bool value,string name){if(!value)throw new Exception(name);Console.WriteLine("PASS "+name);count++;}
   static bool Same(Bitmap a,Bitmap b){if(a.Size!=b.Size)return false;for(int y=0;y<a.Height;y++)for(int x=0;x<a.Width;x++)if(a.GetPixel(x,y)!=b.GetPixel(x,y))return false;return true;}
   static void Mouse(Control control,string eventName,Point point){typeof(Control).GetMethod("OnMouse"+eventName,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(control,new object[]{new MouseEventArgs(MouseButtons.Left,1,point.X,point.Y,0)});}
-  static void Key(Editor editor,Keys key){typeof(Editor).GetMethod("ProcessCmdKey",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(editor,new object[]{Message.Create(editor.Handle,0,IntPtr.Zero,IntPtr.Zero),key});}
+  static void Key(Form form,Keys key){form.GetType().GetMethod("ProcessCmdKey",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(form,new object[]{Message.Create(form.Handle,0,IntPtr.Zero,IntPtr.Zero),key});}
   static ToolStripButton StripButton(Control root,string text){foreach(Control control in root.Controls){var strip=control as ToolStrip;if(strip!=null)foreach(ToolStripItem item in strip.Items){var button=item as ToolStripButton;if(button!=null&&button.Text==text)return button;}var nested=StripButton(control,text);if(nested!=null)return nested;}return null;}
   static void ToolButton(Editor editor,string text){var button=StripButton(editor,text);if(button==null)throw new Exception("Tool not found: "+text);button.PerformClick();}
   static Point OnCanvas(Canvas canvas,Point pixel){var view=canvas.View;return new Point(view.X+(int)Math.Round(pixel.X*(double)view.Width/canvas.Image.Width),view.Y+(int)Math.Round(pixel.Y*(double)view.Height/canvas.Image.Height));}
@@ -282,6 +282,41 @@ namespace MyShot {
     Check(rejected,"incomplete or invalid manifest is rejected");
    }
   }
+  // Região de captura: depois de soltar o arraste ela continua ajustável e só é capturada ao confirmar.
+  static void RegionAdjustment(){
+   var limit=new Rectangle(0,0,1000,800);var r=new Rectangle(100,100,200,100);
+   Check(RegionEditing.HitTest(r,new Point(150,150),6)==RegionEditing.Grip.Move,"region interior grabs for moving");
+   Check(RegionEditing.HitTest(r,new Point(97,150),6)==RegionEditing.Grip.Left,"region edge grabs from just outside");
+   Check(RegionEditing.HitTest(r,new Point(302,203),6)==(RegionEditing.Grip.Right|RegionEditing.Grip.Bottom),"region corner grabs two edges");
+   Check(RegionEditing.HitTest(r,new Point(90,150),6)==RegionEditing.Grip.None,"far outside region starts a new selection");
+   Check(RegionEditing.HitTest(new Rectangle(10,10,8,8),new Point(14,14),6)==RegionEditing.Grip.Move,"tiny region keeps a move area");
+   Check(RegionEditing.Resize(r,RegionEditing.Grip.Right,new Point(3,0),limit)==new Rectangle(100,100,203,100),"pushing the right edge grows the region");
+   Check(RegionEditing.Resize(r,RegionEditing.Grip.Left|RegionEditing.Grip.Top,new Point(-10,-5),limit)==new Rectangle(90,95,210,105),"corner drag grows two sides");
+   Check(RegionEditing.Resize(r,RegionEditing.Grip.Left,new Point(250,0),limit)==Rectangle.FromLTRB(300,100,350,200),"dragging past the opposite edge flips the region");
+   Check(RegionEditing.Resize(r,RegionEditing.Grip.Right,new Point(5000,0),limit).Right==1000,"resizing stays inside the screen");
+   Check(RegionEditing.Move(r,new Point(-500,10),limit)==new Rectangle(0,110,200,100)&&RegionEditing.Move(r,new Point(5000,5000),limit)==new Rectangle(800,700,200,100),"moving stays inside the screen and keeps the size");
+   var bounds=new Rectangle(0,0,400,300);
+   using(var desktop=new Bitmap(400,300)){
+    using(var selection=new Selection(desktop,bounds,null)){
+     var handle=selection.Handle;
+     Mouse(selection,"Down",new Point(50,50));Mouse(selection,"Move",new Point(150,120));Mouse(selection,"Up",new Point(150,120));
+     Check(selection.DialogResult==DialogResult.None,"releasing the drag keeps the region open for adjustment");
+     Mouse(selection,"Down",new Point(100,85));Mouse(selection,"Move",new Point(110,95));Mouse(selection,"Up",new Point(110,95));
+     Mouse(selection,"Down",new Point(160,100));Mouse(selection,"Move",new Point(180,100));Mouse(selection,"Up",new Point(180,100));
+     Key(selection,Keys.Right);Key(selection,Keys.Control|Keys.Down);
+     Check(selection.DialogResult==DialogResult.None,"adjusting never captures by itself");
+     Key(selection,Keys.Enter);
+     Check(selection.DialogResult==DialogResult.OK&&selection.Selected==new Rectangle(61,60,120,71),"moved, resized and keyboard-adjusted region is captured on Enter");
+    }
+    using(var selection=new Selection(desktop,bounds,new Rectangle(20,20,50,40))){
+     var handle=selection.Handle;
+     Mouse(selection,"Down",new Point(70,40));Mouse(selection,"Move",new Point(90,40));Mouse(selection,"Up",new Point(90,40));
+     Mouse(selection,"Down",new Point(200,200));Mouse(selection,"Up",new Point(200,200));
+     Key(selection,Keys.Enter);
+     Check(selection.DialogResult==DialogResult.OK&&selection.Selected==new Rectangle(20,20,70,40),"last region can be adjusted and a stray click keeps it");
+    }
+   }
+  }
   [STAThread] static int Main(string[] args){
    string output=args.Length>0?args[0]:Path.GetFullPath("research/private/validation");Directory.CreateDirectory(output);
    Home.Quiet=true;
@@ -291,6 +326,7 @@ namespace MyShot {
     Rectangle virtualRect=new Rectangle(-1920,0,5360,1440);var physical=new Point(-1800,220);var local=new Point(physical.X-virtualRect.X,physical.Y-virtualRect.Y);
     Check(local==new Point(120,220),"negative monitor origin mapping");
     var view=Geometry.Fit(new Size(1600,1000),new Rectangle(0,0,800,600));Check(Geometry.ImagePoint(new Point(400,300),view,new Size(1600,1000))==new Point(800,500),"scaled preview maps to source pixels");
+    RegionAdjustment();
     using(var source=new Bitmap(640,400)){
      for(int y=0;y<source.Height;y++)for(int x=0;x<source.Width;x++)source.SetPixel(x,y,Color.FromArgb(x%256,y%256,(x+y)%256));
      source.Save(Path.Combine(output,"fixture.png"));
